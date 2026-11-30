@@ -100,7 +100,9 @@ pub use rates_and_lag::{
     compute_wastewater_lead_lag, AgeStandardizedResult, LagCorrelationPoint, SpatialClusterScore,
 };
 pub use renewal_rt::{
-    build_discrete_gamma_si, compute_cori_rt, CoriRtConfig, CoriRtEstimate, CoriRtSeries,
+    build_discrete_gamma_si, compute_cori_rt, compute_delay_adjusted_rt_and_growth,
+    export_rt_growth_csv, export_rt_growth_json, format_rt_growth_csv, CoriRtConfig,
+    CoriRtEstimate, CoriRtSeries, DelayAdjustedRtPoint, DelayAdjustedRtReport,
 };
 pub use seir::{
     calibrate_and_project_seir, seir_pathogen_presets, SeirConfig, SeirForecastResult,

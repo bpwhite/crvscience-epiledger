@@ -23,15 +23,20 @@ use crate::genomic_tab::GenomicWorkbenchState;
 use crate::network_tab::SuperspreadingWorkbenchState;
 use crate::scoring_sitrep_tab::ScoringSitrepWorkbenchState;
 use crate::severity_surge_tab::SeveritySurgeWorkbenchState;
+use crate::sitrep_export::{render_standalone_sitrep_html, SitRepContext};
 use crate::wastewater_amr_tab::WastewaterAmrWorkbenchState;
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 use egui_plot::{Bar, BarChart, Legend, Line, Plot, PlotPoints, Points, Polygon, VLine};
 use epi_analytics::{
-    build_us_state_scan_zones, calibrate_and_project_seir, compute_aberrations, compute_cori_rt,
-    compute_disproportionality_2x2, compute_kulldorff_spatial_clusters,
-    compute_taylor_linearized_mean, nowcast_from_reporting_triangle, nowcast_parametric_delay,
-    run_kulldorff_circular_scan, seir_pathogen_presets, AberrationConfig, AberrationMethod,
-    AberrationSeries, ComplexSurveyEstimate, CoriRtConfig, CoriRtSeries, DisproportionalitySignal,
+    build_us_state_scan_zones, builtin_multi_jurisdiction_dp_inputs_for_campaign,
+    calibrate_and_project_seir, compute_aberrations, compute_cori_rt,
+    compute_delay_adjusted_rt_and_growth, compute_disproportionality_2x2,
+    compute_kulldorff_spatial_clusters, compute_multi_jurisdiction_dp_risk_digest,
+    compute_taylor_linearized_mean, export_dp_risk_digest_csv, export_dp_risk_digest_json,
+    export_rt_growth_csv, export_rt_growth_json, nowcast_from_reporting_triangle,
+    nowcast_parametric_delay, run_kulldorff_circular_scan, seir_pathogen_presets,
+    AberrationConfig, AberrationMethod, AberrationSeries, ComplexSurveyEstimate, CoriRtConfig,
+    CoriRtSeries, DelayAdjustedRtReport, DisproportionalitySignal, DpRiskDigestConfig,
     LonelyPsuStrategy, MultiZoneCluster, NowcastSeries, ParametricNowcastConfig, ReportingTriangle,
     SeirConfig, SeirForecastResult, SpatialClusterScore, SpatialScanInputZone,
 };
@@ -340,6 +345,8 @@ pub struct EpiLedgerGuiApp {
     global_search_query: String,
     focus_global_search: bool,
     show_about_modal: bool,
+    show_command_palette: bool,
+    palette_query: String,
     status_banner: String,
     suppression_policy: SuppressionPolicy,
 
@@ -351,6 +358,7 @@ pub struct EpiLedgerGuiApp {
     selected_si_preset: String,
     ab_cfg: AberrationConfig,
     cached_rt: CoriRtSeries,
+    cached_rt_growth: DelayAdjustedRtReport,
     cached_ab: AberrationSeries,
 
     // Reporting-Delay Nowcasting & SEIR Compartmental Forecasting state
@@ -466,6 +474,8 @@ impl EpiLedgerGuiApp {
 
         let counts: Vec<f64> = active_dataset.points.iter().map(|p| p.count).collect();
         let cached_rt = compute_cori_rt(&counts, &rt_cfg);
+        let cached_rt_growth =
+            compute_delay_adjusted_rt_and_growth(&counts, &rt_cfg, &nowcast_cfg, 4);
         let cached_ab = compute_aberrations(&counts, &ab_cfg);
         let cached_nowcast = nowcast_parametric_delay(&counts, &nowcast_cfg);
         let cached_seir = calibrate_and_project_seir(&counts, true, Some(&nowcast_cfg), &seir_cfg);
@@ -507,6 +517,8 @@ impl EpiLedgerGuiApp {
             global_search_query: String::new(),
             focus_global_search: false,
             show_about_modal: false,
+            show_command_palette: false,
+            palette_query: String::new(),
             status_banner: "Synchronized 5-Domain Surveillance Workbench ready (Active Cohort: US Measles 2022–2026).".to_string(),
             suppression_policy: SuppressionPolicy::Unmasked,
             active_dataset,
@@ -516,6 +528,7 @@ impl EpiLedgerGuiApp {
             selected_si_preset: "measles".to_string(),
             ab_cfg,
             cached_rt,
+            cached_rt_growth,
             cached_ab,
             nowcast_cfg,
             use_triangle_when_available: false,
@@ -668,6 +681,8 @@ impl EpiLedgerGuiApp {
     fn recompute_analytics(&mut self) {
         let counts: Vec<f64> = self.active_dataset.points.iter().map(|p| p.count).collect();
         self.cached_rt = compute_cori_rt(&counts, &self.rt_cfg);
+        self.cached_rt_growth =
+            compute_delay_adjusted_rt_and_growth(&counts, &self.rt_cfg, &self.nowcast_cfg, 4);
         self.cached_ab = compute_aberrations(&counts, &self.ab_cfg);
         self.recompute_seir_and_nowcast();
     }
@@ -842,14 +857,16 @@ impl EpiLedgerGuiApp {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.show_about_modal {
                 self.show_about_modal = false;
+            } else if self.show_command_palette {
+                self.show_command_palette = false;
             } else if !self.global_search_query.is_empty() {
                 self.global_search_query.clear();
             }
         }
-        if ctx.input(|i| {
-            (i.modifiers.ctrl || i.modifiers.command)
-                && (i.key_pressed(egui::Key::K) || i.key_pressed(egui::Key::F))
-        }) {
+        if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::K)) {
+            self.show_command_palette = !self.show_command_palette;
+        }
+        if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::F)) {
             self.focus_global_search = true;
         }
         let (alt_pillar_idx, ctrl_tab_dir) = ctx.input(|i| {
@@ -921,7 +938,17 @@ impl EpiLedgerGuiApp {
             }
 
             ui.separator();
-            ui.label(RichText::new("Search (Ctrl+K):").small().weak());
+            if ui
+                .selectable_label(
+                    self.show_command_palette,
+                    RichText::new("Ctrl+K Palette").color(Color32::from_rgb(250, 204, 21)),
+                )
+                .on_hover_text("Open fuzzy Command Palette across all 16 modules, cohorts, privacy masks, and exports (Ctrl+K)")
+                .clicked()
+            {
+                self.show_command_palette = !self.show_command_palette;
+            }
+            ui.label(RichText::new("Search (Ctrl+F):").small().weak());
             let search_resp = ui.add(
                 egui::TextEdit::singleline(&mut self.global_search_query)
                     .desired_width(175.0)
@@ -1126,17 +1153,38 @@ impl EpiLedgerGuiApp {
             });
 
             cols[1].group(|ui| {
-                ui.label(RichText::new("CORI INSTANTANEOUS Rt").small().weak());
+                ui.label(RichText::new("CORI Rt & DELAY-ADJ GROWTH").small().weak());
                 if let Some(Some(est)) = self.cached_rt.estimates.last() {
-                    let col = if est.mean > 1.0 {
+                    let adj_rt = self.cached_rt_growth.latest_delay_adj_rt.unwrap_or(est.mean);
+                    let col = if adj_rt > 1.0 {
                         Color32::from_rgb(244, 63, 94)
                     } else {
                         Color32::from_rgb(16, 185, 129)
                     };
-                    ui.heading(RichText::new(format!("{:.2}", est.mean)).monospace().color(col));
+                    let prob_txt = self
+                        .cached_rt_growth
+                        .latest_prob_rt_gt_1
+                        .map(|p| format!(" | P(>1) {:.0}%", p * 100.0))
+                        .unwrap_or_default();
+                    let td_txt = self
+                        .cached_rt_growth
+                        .latest_doubling_time_days
+                        .map(|td| {
+                            if td >= 0.0 {
+                                format!(" | Td +{td:.0}d")
+                            } else {
+                                format!(" | Th {:.0}d", td.abs())
+                            }
+                        })
+                        .unwrap_or_default();
+                    ui.heading(
+                        RichText::new(format!("{:.2} (Adj {:.2})", est.mean, adj_rt))
+                            .monospace()
+                            .color(col),
+                    );
                     ui.label(
                         RichText::new(format!(
-                            "95% CrI [{:.2}, {:.2}]",
+                            "95% CrI [{:.2}, {:.2}]{prob_txt}{td_txt}",
                             est.cri_low_95, est.cri_high_95
                         ))
                         .small()
@@ -3206,6 +3254,230 @@ impl EpiLedgerGuiApp {
                 self.show_about_modal = false;
             }
         }
+
+        if self.show_command_palette {
+            self.draw_command_palette_modal(ctx);
+        }
+    }
+
+    fn draw_command_palette_modal(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_command_palette;
+        let mut chosen_tab: Option<(ActiveTab, &'static str)> = None;
+        let mut chosen_campaign: Option<SurveillanceCampaignPreset> = None;
+        let mut toggle_nchs = false;
+        let mut toggle_nowcast_seir = false;
+        let mut export_sitrep = false;
+        let mut export_dp_json = false;
+        let mut export_dp_csv = false;
+        let mut export_rt_json = false;
+        let mut export_rt_csv = false;
+
+        egui::Window::new("EpiLedger Command Palette (Ctrl+K)")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(540.0)
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 60.0])
+            .show(ctx, |ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.palette_query)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Jump to 16 modules, switch cohort preset, toggle NCHS <=9 mask, or export digests..."),
+                );
+                resp.request_focus();
+                ui.separator();
+
+                let q = self.palette_query.trim().to_ascii_lowercase();
+                let matches = |hay: &str| -> bool {
+                    q.is_empty()
+                        || q.split_whitespace()
+                            .all(|tok| hay.to_ascii_lowercase().contains(tok))
+                };
+
+                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    for &(tab, title, tags) in &ActiveTab::ALL_SEARCHABLE {
+                        let hay = format!("{} {title} {tags}", tab.pillar().label());
+                        if matches(&hay)
+                            && ui
+                                .selectable_label(
+                                    self.active_tab == tab,
+                                    format!("[Module · {}] {title}", tab.pillar().label()),
+                                )
+                                .clicked()
+                        {
+                            chosen_tab = Some((tab, title));
+                        }
+                    }
+
+                    ui.separator();
+                    for preset in SurveillanceCampaignPreset::ALL {
+                        let hay = format!("cohort preset {} {}", preset.label(), preset.pathogen());
+                        if matches(&hay)
+                            && ui
+                                .selectable_label(
+                                    self.active_campaign == preset,
+                                    format!("[Cohort] {}", preset.label()),
+                                )
+                                .clicked()
+                        {
+                            chosen_campaign = Some(preset);
+                        }
+                    }
+
+                    ui.separator();
+                    if matches("toggle nchs wonder <=9 suppression privacy mask")
+                        && ui.button("[Privacy] Toggle NCHS <=9 Cell Suppression Mask").clicked()
+                    {
+                        toggle_nchs = true;
+                    }
+                    if matches("toggle nowcast seir coupling reporting delay")
+                        && ui.button("[Model] Toggle Nowcast -> SEIR Initialization Coupling").clicked()
+                    {
+                        toggle_nowcast_seir = true;
+                    }
+                    if matches("export sitrep html svg situation report")
+                        && ui.button("[Export] Standalone HTML5/SVG SitRep (epiledger_sitrep.html)").clicked()
+                    {
+                        export_sitrep = true;
+                    }
+                    if matches("export dp risk digest multi-jurisdiction icu surge json")
+                        && ui.button("[Export] Multi-Jurisdiction DP Risk Digest (.JSON)").clicked()
+                    {
+                        export_dp_json = true;
+                    }
+                    if matches("export dp risk digest multi-jurisdiction icu surge csv")
+                        && ui.button("[Export] Multi-Jurisdiction DP Risk Digest (.CSV)").clicked()
+                    {
+                        export_dp_csv = true;
+                    }
+                    if matches("export delay-adjusted rt growth rate doubling time json")
+                        && ui.button("[Export] Delay-Adjusted Rt & Doubling-Time Digest (.JSON)").clicked()
+                    {
+                        export_rt_json = true;
+                    }
+                    if matches("export delay-adjusted rt growth rate doubling time csv")
+                        && ui.button("[Export] Delay-Adjusted Rt & Doubling-Time Digest (.CSV)").clicked()
+                    {
+                        export_rt_csv = true;
+                    }
+                });
+            });
+
+        if let Some((tab, title)) = chosen_tab {
+            self.active_tab = tab;
+            self.status_banner = format!("Command Palette -> {title}");
+            open = false;
+        }
+        if let Some(preset) = chosen_campaign {
+            self.apply_campaign_preset(preset);
+            open = false;
+        }
+        if toggle_nchs {
+            self.suppression_policy = if self.suppression_policy == SuppressionPolicy::NchsWonderLe9 {
+                SuppressionPolicy::Unmasked
+            } else {
+                SuppressionPolicy::NchsWonderLe9
+            };
+            self.status_banner = format!("Suppression policy: {:?}", self.suppression_policy);
+            open = false;
+        }
+        if toggle_nowcast_seir {
+            self.feed_nowcast_into_seir = !self.feed_nowcast_into_seir;
+            self.recompute_seir_and_nowcast();
+            self.status_banner = format!(
+                "Nowcast -> SEIR coupling: {}",
+                if self.feed_nowcast_into_seir { "ON" } else { "OFF" }
+            );
+            open = false;
+        }
+        if export_sitrep {
+            if let Some(ref bt) = self.scoring_sitrep.cached_backtest {
+                let ctx_sr = SitRepContext {
+                    dataset: &self.active_dataset,
+                    suppression_policy: self.suppression_policy,
+                    rt_series: &self.cached_rt,
+                    ab_series: &self.cached_ab,
+                    nowcast: &self.cached_nowcast,
+                    backtest: bt,
+                    spatial_clusters: &self.cached_zone_clusters,
+                };
+                let html = render_standalone_sitrep_html(&ctx_sr);
+                match std::fs::write("epiledger_sitrep.html", html) {
+                    Ok(()) => {
+                        self.status_banner =
+                            "Exported standalone SitRep to epiledger_sitrep.html".to_string();
+                    }
+                    Err(e) => self.status_banner = format!("SitRep export error: {e}"),
+                }
+            } else {
+                self.status_banner =
+                    "Open Tab 10 (WIS Scoring & SitRep) once to populate backtest before exporting SitRep."
+                        .to_string();
+            }
+            open = false;
+        }
+        if export_dp_json || export_dp_csv {
+            let inputs = builtin_multi_jurisdiction_dp_inputs_for_campaign(self.active_campaign);
+            match compute_multi_jurisdiction_dp_risk_digest(
+                &inputs,
+                &DpRiskDigestConfig {
+                    cori_cfg: self.rt_cfg,
+                    ..Default::default()
+                },
+            ) {
+                Ok(digest) => {
+                    let res = if export_dp_json {
+                        let json = export_dp_risk_digest_json(&digest);
+                        std::fs::write("epiledger_dp_risk_digest.json", json).map(|()| {
+                            "Exported DP Risk Digest to epiledger_dp_risk_digest.json".to_string()
+                        })
+                    } else {
+                        let csv = export_dp_risk_digest_csv(&digest);
+                        std::fs::write("epiledger_dp_risk_digest.csv", csv).map(|()| {
+                            "Exported DP Risk Digest to epiledger_dp_risk_digest.csv".to_string()
+                        })
+                    };
+                    match res {
+                        Ok(msg) => self.status_banner = msg,
+                        Err(e) => self.status_banner = format!("DP Risk Digest export error: {e}"),
+                    }
+                }
+                Err(e) => {
+                    self.status_banner = format!("DP Risk Digest computation error: {e}");
+                }
+            }
+            open = false;
+        }
+        if export_rt_json {
+            match export_rt_growth_json(
+                &self.cached_rt_growth,
+                std::path::Path::new("epiledger_rt_growth.json"),
+            ) {
+                Ok(()) => {
+                    self.status_banner =
+                        "Exported Delay-Adjusted Rt & Growth Digest to epiledger_rt_growth.json"
+                            .to_string();
+                }
+                Err(e) => self.status_banner = format!("Rt/Growth JSON export error: {e}"),
+            }
+            open = false;
+        }
+        if export_rt_csv {
+            match export_rt_growth_csv(
+                &self.cached_rt_growth,
+                std::path::Path::new("epiledger_rt_growth.csv"),
+            ) {
+                Ok(()) => {
+                    self.status_banner =
+                        "Exported Delay-Adjusted Rt & Growth Digest to epiledger_rt_growth.csv"
+                            .to_string();
+                }
+                Err(e) => self.status_banner = format!("Rt/Growth CSV export error: {e}"),
+            }
+            open = false;
+        }
+
+        self.show_command_palette = open;
     }
 }
 
@@ -3431,5 +3703,39 @@ mod tests {
         let _ = ctx.run(egui::RawInput::default(), |c| app.update_ui(c));
         assert!(app.dp_audit.last_bench.is_some());
         assert_eq!(app.dp_audit.last_bench.as_ref().unwrap().num_unique_patients, 600);
+    }
+
+    #[test]
+    fn ctrl_k_command_palette_and_delay_adjusted_rt_growth_cached() {
+        let ctx = egui::Context::default();
+        let mut app = EpiLedgerGuiApp::new_headless(&ctx, PathBuf::from(":memory:"));
+        assert!(!app.show_command_palette);
+        assert_eq!(app.cached_rt_growth.weeks_observed, app.active_dataset.points.len());
+        assert!(app.cached_rt_growth.latest_delay_adj_rt.is_some());
+
+        let step_key = |app: &mut EpiLedgerGuiApp, key: egui::Key, modifiers: egui::Modifiers| {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                modifiers,
+                ..Default::default()
+            };
+            raw.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+            let _ = ctx.run(raw, |c| app.update_ui(c));
+        };
+
+        step_key(&mut app, egui::Key::K, egui::Modifiers::CTRL);
+        assert!(app.show_command_palette);
+
+        step_key(&mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!app.show_command_palette);
     }
 }

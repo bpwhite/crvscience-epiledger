@@ -13,8 +13,12 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://gnu.org>.
 
-use crate::math::{gamma_pdf, gamma_quantile};
+use crate::math::{gamma_pdf, gamma_quantile, regularized_gamma_p};
+use crate::nowcast::{nowcast_parametric_delay, ParametricNowcastConfig};
+use epi_core::EpiError;
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
+use std::path::Path;
 
 /// Minimum sliding-window incident cases required by Cori et al. (2013, *Am J Epidemiol*
 /// / *EpiEstim*) to keep the posterior coefficient of variation CV <= 0.30 (`>= 12` cases).
@@ -113,13 +117,23 @@ pub fn build_discrete_gamma_si(
 /// When `si_mean_days < 7.0` on weekly series, reconstructs daily incidence via mass-conserving
 /// EM-inspired smoothing before evaluating the daily renewal equation (Nash et al., PMC10491397).
 pub fn compute_cori_rt(weekly_counts: &[f64], cfg: &CoriRtConfig) -> CoriRtSeries {
+    compute_cori_rt_with_probs(weekly_counts, cfg).0
+}
+
+fn compute_cori_rt_with_probs(
+    weekly_counts: &[f64],
+    cfg: &CoriRtConfig,
+) -> (CoriRtSeries, Vec<Option<f64>>) {
     let n = weekly_counts.len();
     if n == 0 {
-        return CoriRtSeries {
-            estimates: Vec::new(),
-            discrete_kernel: Vec::new(),
-            used_daily_em_disaggregation: false,
-        };
+        return (
+            CoriRtSeries {
+                estimates: Vec::new(),
+                discrete_kernel: Vec::new(),
+                used_daily_em_disaggregation: false,
+            },
+            Vec::new(),
+        );
     }
 
     let tau = cfg.tau_weeks.max(1);
@@ -138,6 +152,7 @@ pub fn compute_cori_rt(weekly_counts: &[f64], cfg: &CoriRtConfig) -> CoriRtSerie
         }
 
         let mut estimates = vec![None; n];
+        let mut probs = vec![None; n];
         for t in 1..n {
             let start = t.saturating_sub(tau - 1).max(1);
             let mut sum_i = 0.0;
@@ -155,6 +170,7 @@ pub fn compute_cori_rt(weekly_counts: &[f64], cfg: &CoriRtConfig) -> CoriRtSerie
                     cri_low_95: gamma_quantile(0.025, a_post, b_post),
                     cri_high_95: gamma_quantile(0.975, a_post, b_post),
                 });
+                probs[t] = Some((1.0 - regularized_gamma_p(a_post, b_post)).clamp(0.0, 1.0));
             }
         }
 
@@ -165,11 +181,14 @@ pub fn compute_cori_rt(weekly_counts: &[f64], cfg: &CoriRtConfig) -> CoriRtSerie
             .map(|(s, &val)| (format!("Wk +{s}"), val))
             .collect();
 
-        CoriRtSeries {
-            estimates,
-            discrete_kernel,
-            used_daily_em_disaggregation: false,
-        }
+        (
+            CoriRtSeries {
+                estimates,
+                discrete_kernel,
+                used_daily_em_disaggregation: false,
+            },
+            probs,
+        )
     } else {
         // Mass-conserving daily reconstruction preserving exact weekly totals
         let daily_len = n * 7;
@@ -211,6 +230,7 @@ pub fn compute_cori_rt(weekly_counts: &[f64], cfg: &CoriRtConfig) -> CoriRtSerie
 
         let tau_days = tau * 7;
         let mut estimates = vec![None; n];
+        let mut probs = vec![None; n];
         for wk in 1..n {
             let end_d = wk * 7 + 6;
             let start_d = end_d.saturating_sub(tau_days - 1).max(1);
@@ -225,6 +245,7 @@ pub fn compute_cori_rt(weekly_counts: &[f64], cfg: &CoriRtConfig) -> CoriRtSerie
                     cri_low_95: gamma_quantile(0.025, a_post, b_post),
                     cri_high_95: gamma_quantile(0.975, a_post, b_post),
                 });
+                probs[wk] = Some((1.0 - regularized_gamma_p(a_post, b_post)).clamp(0.0, 1.0));
             }
         }
 
@@ -236,12 +257,258 @@ pub fn compute_cori_rt(weekly_counts: &[f64], cfg: &CoriRtConfig) -> CoriRtSerie
             .map(|(s, &val)| (format!("d+{s}"), val))
             .collect();
 
-        CoriRtSeries {
-            estimates,
-            discrete_kernel,
-            used_daily_em_disaggregation: true,
-        }
+        (
+            CoriRtSeries {
+                estimates,
+                discrete_kernel,
+                used_daily_em_disaggregation: true,
+            },
+            probs,
+        )
     }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct DelayAdjustedRtPoint {
+    pub week_index: usize,
+    pub raw_count: f64,
+    pub nowcast_mean: f64,
+    pub completeness_fraction: f64,
+    pub raw_rt_mean: Option<f64>,
+    pub delay_adj_rt_mean: Option<f64>,
+    pub delay_adj_rt_low_95: Option<f64>,
+    pub delay_adj_rt_high_95: Option<f64>,
+    pub prob_rt_gt_1: Option<f64>,
+    pub growth_rate_per_week: Option<f64>,
+    pub growth_rate_ci_low: Option<f64>,
+    pub growth_rate_ci_high: Option<f64>,
+    pub doubling_time_days: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DelayAdjustedRtReport {
+    pub weeks_observed: usize,
+    pub growth_window_weeks: usize,
+    pub delay_mean_weeks: f64,
+    pub total_imputed_unreported: f64,
+    pub latest_raw_rt: Option<f64>,
+    pub latest_delay_adj_rt: Option<f64>,
+    pub latest_prob_rt_gt_1: Option<f64>,
+    pub latest_growth_rate_per_week: Option<f64>,
+    pub latest_doubling_time_days: Option<f64>,
+    pub series: Vec<DelayAdjustedRtPoint>,
+}
+
+/// Joint reporting-delay-adjusted Cori `R_t`, exact Gamma posterior supercriticality
+/// probability `P(R_t > 1)`, sliding-window log-linear exponential growth rate `r(t)` (`wk^-1`),
+/// and epidemic doubling/halving time `T_d = 7 * ln(2) / r(t)` (days).
+pub fn compute_delay_adjusted_rt_and_growth(
+    weekly_counts: &[f64],
+    rt_cfg: &CoriRtConfig,
+    nowcast_cfg: &ParametricNowcastConfig,
+    growth_window_weeks: usize,
+) -> DelayAdjustedRtReport {
+    let n = weekly_counts.len();
+    let win = growth_window_weeks.clamp(3, 12);
+    if n == 0 {
+        return DelayAdjustedRtReport {
+            weeks_observed: 0,
+            growth_window_weeks: win,
+            delay_mean_weeks: nowcast_cfg.delay_mean_weeks,
+            total_imputed_unreported: 0.0,
+            latest_raw_rt: None,
+            latest_delay_adj_rt: None,
+            latest_prob_rt_gt_1: None,
+            latest_growth_rate_per_week: None,
+            latest_doubling_time_days: None,
+            series: Vec::new(),
+        };
+    }
+
+    let nowcast = nowcast_parametric_delay(weekly_counts, nowcast_cfg);
+    let adj_counts: Vec<f64> = nowcast.points.iter().map(|p| p.nowcast_mean).collect();
+    let raw_rt = compute_cori_rt(weekly_counts, rt_cfg);
+    let (adj_rt, adj_probs) = compute_cori_rt_with_probs(&adj_counts, rt_cfg);
+
+    let mut series = Vec::with_capacity(n);
+    for t in 0..n {
+        let nc = &nowcast.points[t];
+        let raw_est = raw_rt.estimates[t];
+        let adj_est = adj_rt.estimates[t];
+        let prob = adj_probs[t];
+
+        // Sliding-window log-linear OLS on ln(nowcast_mean + 0.5)
+        let (r_opt, r_lo_opt, r_hi_opt, td_opt) = if t + 1 >= win {
+            let start = t + 1 - win;
+            let m = win as f64;
+            let mean_x = (m - 1.0) * 0.5;
+            let ys: Vec<f64> = (start..=t).map(|k| (adj_counts[k].max(0.0) + 0.5).ln()).collect();
+            let mean_y = ys.iter().sum::<f64>() / m;
+            let mut sxx = 0.0;
+            let mut sxy = 0.0;
+            for (idx, &y) in ys.iter().enumerate() {
+                let dx = (idx as f64) - mean_x;
+                sxx += dx * dx;
+                sxy += dx * (y - mean_y);
+            }
+            let slope = if sxx > 1e-12 { sxy / sxx } else { 0.0 };
+            let mut rss = 0.0;
+            for (idx, &y) in ys.iter().enumerate() {
+                let dx = (idx as f64) - mean_x;
+                let pred = mean_y + slope * dx;
+                rss += (y - pred) * (y - pred);
+            }
+            let dof = (win.saturating_sub(2)).max(1) as f64;
+            let se_slope = ((rss / dof) / sxx.max(1e-12)).sqrt();
+            let half_ci = 1.96 * se_slope;
+            let td = if slope.abs() >= 1e-3 {
+                Some((7.0 * std::f64::consts::LN_2) / slope)
+            } else {
+                None
+            };
+            (Some(slope), Some(slope - half_ci), Some(slope + half_ci), td)
+        } else {
+            (None, None, None, None)
+        };
+
+        series.push(DelayAdjustedRtPoint {
+            week_index: t,
+            raw_count: weekly_counts[t].max(0.0),
+            nowcast_mean: nc.nowcast_mean,
+            completeness_fraction: nc.completeness_fraction,
+            raw_rt_mean: raw_est.map(|e| e.mean),
+            delay_adj_rt_mean: adj_est.map(|e| e.mean),
+            delay_adj_rt_low_95: adj_est.map(|e| e.cri_low_95),
+            delay_adj_rt_high_95: adj_est.map(|e| e.cri_high_95),
+            prob_rt_gt_1: prob,
+            growth_rate_per_week: r_opt,
+            growth_rate_ci_low: r_lo_opt,
+            growth_rate_ci_high: r_hi_opt,
+            doubling_time_days: td_opt,
+        });
+    }
+
+    let last = series.last().copied();
+    DelayAdjustedRtReport {
+        weeks_observed: n,
+        growth_window_weeks: win,
+        delay_mean_weeks: nowcast_cfg.delay_mean_weeks,
+        total_imputed_unreported: nowcast.total_imputed_unreported,
+        latest_raw_rt: last.and_then(|p| p.raw_rt_mean),
+        latest_delay_adj_rt: last.and_then(|p| p.delay_adj_rt_mean),
+        latest_prob_rt_gt_1: last.and_then(|p| p.prob_rt_gt_1),
+        latest_growth_rate_per_week: last.and_then(|p| p.growth_rate_per_week),
+        latest_doubling_time_days: last.and_then(|p| p.doubling_time_days),
+        series,
+    }
+}
+
+pub fn format_rt_growth_csv(report: &DelayAdjustedRtReport) -> String {
+    let mut out = String::from(
+        "week_index,raw_count,nowcast_mean,completeness_fraction,raw_rt_mean,delay_adj_rt_mean,delay_adj_rt_low_95,delay_adj_rt_high_95,prob_rt_gt_1,growth_rate_per_week,growth_rate_ci_low,growth_rate_ci_high,doubling_time_days\n",
+    );
+    let fmt_opt = |v: Option<f64>, prec: usize| -> String {
+        match v {
+            Some(x) if x.is_finite() => format!("{x:.prec$}"),
+            _ => String::new(),
+        }
+    };
+    for p in &report.series {
+        let _ = writeln!(
+            out,
+            "{},{:.2},{:.2},{:.4},{},{},{},{},{},{},{},{},{}",
+            p.week_index,
+            p.raw_count,
+            p.nowcast_mean,
+            p.completeness_fraction,
+            fmt_opt(p.raw_rt_mean, 4),
+            fmt_opt(p.delay_adj_rt_mean, 4),
+            fmt_opt(p.delay_adj_rt_low_95, 4),
+            fmt_opt(p.delay_adj_rt_high_95, 4),
+            fmt_opt(p.prob_rt_gt_1, 4),
+            fmt_opt(p.growth_rate_per_week, 5),
+            fmt_opt(p.growth_rate_ci_low, 5),
+            fmt_opt(p.growth_rate_ci_high, 5),
+            fmt_opt(p.doubling_time_days, 2),
+        );
+    }
+    out
+}
+
+pub fn format_rt_growth_json(report: &DelayAdjustedRtReport) -> String {
+    let fmt_opt = |v: Option<f64>, prec: usize| -> String {
+        match v {
+            Some(x) if x.is_finite() => format!("{x:.prec$}"),
+            _ => "null".to_string(),
+        }
+    };
+    let mut out = String::with_capacity(2048);
+    out.push_str("{\n");
+    let _ = writeln!(out, "  \"weeks_observed\": {},", report.weeks_observed);
+    let _ = writeln!(out, "  \"growth_window_weeks\": {},", report.growth_window_weeks);
+    let _ = writeln!(out, "  \"delay_mean_weeks\": {:.4},", report.delay_mean_weeks);
+    let _ = writeln!(
+        out,
+        "  \"total_imputed_unreported\": {:.4},",
+        report.total_imputed_unreported
+    );
+    let _ = writeln!(out, "  \"latest_raw_rt\": {},", fmt_opt(report.latest_raw_rt, 4));
+    let _ = writeln!(
+        out,
+        "  \"latest_delay_adj_rt\": {},",
+        fmt_opt(report.latest_delay_adj_rt, 4)
+    );
+    let _ = writeln!(
+        out,
+        "  \"latest_prob_rt_gt_1\": {},",
+        fmt_opt(report.latest_prob_rt_gt_1, 4)
+    );
+    let _ = writeln!(
+        out,
+        "  \"latest_growth_rate_per_week\": {},",
+        fmt_opt(report.latest_growth_rate_per_week, 5)
+    );
+    let _ = writeln!(
+        out,
+        "  \"latest_doubling_time_days\": {},",
+        fmt_opt(report.latest_doubling_time_days, 2)
+    );
+    out.push_str("  \"series\": [\n");
+    for (idx, p) in report.series.iter().enumerate() {
+        let comma = if idx + 1 < report.series.len() { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "    {{\"week_index\": {}, \"raw_count\": {:.2}, \"nowcast_mean\": {:.2}, \"completeness_fraction\": {:.4}, \"raw_rt_mean\": {}, \"delay_adj_rt_mean\": {}, \"delay_adj_rt_low_95\": {}, \"delay_adj_rt_high_95\": {}, \"prob_rt_gt_1\": {}, \"growth_rate_per_week\": {}, \"growth_rate_ci_low\": {}, \"growth_rate_ci_high\": {}, \"doubling_time_days\": {}}}{}",
+            p.week_index,
+            p.raw_count,
+            p.nowcast_mean,
+            p.completeness_fraction,
+            fmt_opt(p.raw_rt_mean, 4),
+            fmt_opt(p.delay_adj_rt_mean, 4),
+            fmt_opt(p.delay_adj_rt_low_95, 4),
+            fmt_opt(p.delay_adj_rt_high_95, 4),
+            fmt_opt(p.prob_rt_gt_1, 4),
+            fmt_opt(p.growth_rate_per_week, 5),
+            fmt_opt(p.growth_rate_ci_low, 5),
+            fmt_opt(p.growth_rate_ci_high, 5),
+            fmt_opt(p.doubling_time_days, 2),
+            comma
+        );
+    }
+    out.push_str("  ]\n}\n");
+    out
+}
+
+pub fn export_rt_growth_json(report: &DelayAdjustedRtReport, path: &Path) -> Result<(), EpiError> {
+    let json = format_rt_growth_json(report);
+    std::fs::write(path, json)?;
+    Ok(())
+}
+
+pub fn export_rt_growth_csv(report: &DelayAdjustedRtReport, path: &Path) -> Result<(), EpiError> {
+    let csv = format_rt_growth_csv(report);
+    std::fs::write(path, csv)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -323,5 +590,57 @@ mod tests {
         );
         let total: f64 = w.iter().skip(1).sum();
         assert!((total - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_delay_adjusted_rt_growth_and_doubling_time() {
+        // Exponentially doubling outbreak (r = ln(2) per week -> T_d = 7.0 days)
+        let growing = vec![10.0, 20.0, 40.0, 80.0, 160.0, 320.0, 640.0];
+        let rt_cfg = CoriRtConfig::default();
+        let no_delay = ParametricNowcastConfig {
+            delay_mean_weeks: 0.0,
+            delay_sd_weeks: 0.2,
+            max_delay_weeks: 1,
+            overdispersion_phi: 1.0,
+            smooth_prior_window: 3,
+        };
+        let rep = compute_delay_adjusted_rt_and_growth(&growing, &rt_cfg, &no_delay, 4);
+        let prob = rep.latest_prob_rt_gt_1.expect("prob present");
+        assert!(prob > 0.99, "Expected P(Rt>1) > 0.99, got {prob}");
+        let r = rep.latest_growth_rate_per_week.expect("growth rate present");
+        assert!((r - std::f64::consts::LN_2).abs() < 0.05, "got r={r}");
+        let td = rep.latest_doubling_time_days.expect("doubling time present");
+        assert!((td - 7.0).abs() < 0.5, "Expected ~7 day doubling time, got {td}");
+
+        // Right-truncated tail dip: delay-adjusted Rt must exceed raw Rt
+        let truncated = vec![60.0, 75.0, 90.0, 110.0, 130.0, 145.0, 115.0, 70.0];
+        let rep_trunc = compute_delay_adjusted_rt_and_growth(
+            &truncated,
+            &rt_cfg,
+            &ParametricNowcastConfig::default(),
+            4,
+        );
+        let raw_last = rep_trunc.latest_raw_rt.expect("raw rt");
+        let adj_last = rep_trunc.latest_delay_adj_rt.expect("adj rt");
+        assert!(
+            adj_last > raw_last,
+            "Delay-adjusted Rt ({adj_last}) should exceed truncated raw Rt ({raw_last})"
+        );
+        assert!(rep_trunc.total_imputed_unreported > 10.0);
+
+        let tmp = std::env::temp_dir().join("epiledger_rt_growth_test");
+        let _ = std::fs::create_dir_all(&tmp);
+        let jp = tmp.join("rt_growth.json");
+        let cp = tmp.join("rt_growth.csv");
+        export_rt_growth_json(&rep_trunc, &jp).expect("json");
+        export_rt_growth_csv(&rep_trunc, &cp).expect("csv");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&jp).expect("read json"))
+                .expect("valid RFC 8259 JSON");
+        assert_eq!(parsed["weeks_observed"], 8);
+        let csv_raw = std::fs::read_to_string(&cp).expect("read csv");
+        assert!(csv_raw.contains("doubling_time_days"));
+        assert!(csv_raw.contains("prob_rt_gt_1"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

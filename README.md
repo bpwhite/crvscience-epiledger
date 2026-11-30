@@ -7,7 +7,7 @@ Pure-Rust, local-first public health surveillance, differential-privacy governan
 Ships with **three execution interfaces** in a single `epiledger` binary:
 1. **16-Tab Native `wgpu`/`egui` Desktop Workstation** (`epiledger` or `epiledger gui`)
 2. **8-Screen Headless `ratatui` + `crossterm` SSH Terminal UI** (`epiledger tui`)
-3. **Batch CLI (`39` subcommands)** + zero-JS HTML5/SVG Situation Report (`SitRep`) exporter
+3. **Batch CLI (`41` subcommands)** + zero-JS HTML5/SVG Situation Report (`SitRep`) exporter
 
 ## Workspace Crate Architecture (5 Crates)
 
@@ -16,8 +16,8 @@ Ships with **three execution interfaces** in a single `epiledger` binary:
 | `epi-core` | `crates/epi-core` | `#![forbid(unsafe_code)]` core safety; CDC `MmwrWeek` calendar math, `SuppressionPolicy::NchsWonderLe9` (`<=9`) masking (`CellValue`), SNOMED-CT/ICD-10/LOINC enums, embedded CDC US Measles & State Pertussis baselines |
 | `epi-store` | `crates/epi-store` | `#![forbid(unsafe_code)]` core safety; bundled SQLite WAL (`EpiStore`), CSPRNG-keyed HMAC-SHA256 Discrete Laplace ($\varepsilon$-DP) & Canonne–Kamath–Steinke Discrete Gaussian ($\rho$-zCDP) with $\rho = \varepsilon^2 / 2$ accounting and per-row `zcdp_delta` persistence, tamper-evident SHA-256 hash chain, and hash-blocked 512-bit Bloom PPRL |
 | `epi-ingest` | `crates/epi-ingest` | `#![forbid(unsafe_code)]` core safety; CDC SODA (`NNDSS`, `NWSS`), CMU Delphi FluView, openFDA FAERS, WHO GHO OData, HL7 v2.5.1 ELR, deterministic NSSP ESSENCE `NegEx`, HL7 FHIR R4, GeoJSON, and pure-Rust SAS Transport v5 (`.XPT`) `IBM370` decoder |
-| `epi-analytics` | `crates/epi-analytics` | `#![forbid(unsafe_code)]` core safety; Cori (2013) shifted triangular-tent $R_t$ + daily EM disaggregation, multi-jurisdiction DP $R_t$ & surge comparative risk digest (`JSON`/`CSV`), Farrington/EARS aberration detection, right-truncation delay nowcasting, scoped-parallel RK4 + Binomial tau-leaping SEIR/SEIRS (`reported <= true_weekly_infections`), $K=11$ WIS ensembles, Lloyd-Smith $k$ MLE, Freyja $L_1$ wastewater demixing, `CLSI M39` antibiograms, 3-source CRC, Nishiura cCFR, Gasparrini DLNM, EuroMOMO, Kulldorff spatial scan, NHANES survey variance, FAERS PRR/ROR/IC |
-| `epi-app` | `crates/epi-app` | `#![deny(unsafe_code)]` binary crate (`#[allow(unsafe_code)]` strictly scoped to Win32 `AttachConsole`); 16-tab `egui`/`egui_plot` desktop app (responsive perceptual US cartogram, shaded 95% CrI $R_t$ bands, debounced SEIR sliders, lazy Tab 12 PPRL benchmark, multi-jurisdiction DP risk digest), 8-screen `ratatui` TUI, SitRep HTML/SVG export, and `40`-subcommand CLI |
+| `epi-analytics` | `crates/epi-analytics` | `#![forbid(unsafe_code)]` core safety; Cori (2013) shifted triangular-tent $R_t$ + daily EM disaggregation, joint reporting-delay-adjusted $R_t$ / Gamma posterior $P(R_t > 1)$ / log-linear growth rate $r(t)$ / doubling-halving time $T_d$, multi-jurisdiction DP $R_t$ & surge comparative risk digest (`JSON`/`CSV`), Farrington/EARS aberration detection, right-truncation delay nowcasting, scoped-parallel RK4 + Binomial tau-leaping SEIR/SEIRS (`reported <= true_weekly_infections`), $K=11$ WIS ensembles, Lloyd-Smith $k$ MLE, Freyja $L_1$ wastewater demixing, `CLSI M39` antibiograms, 3-source CRC, Nishiura cCFR, Gasparrini DLNM, EuroMOMO, Kulldorff spatial scan, NHANES survey variance, FAERS PRR/ROR/IC |
+| `epi-app` | `crates/epi-app` | `#![deny(unsafe_code)]` binary crate (`#[allow(unsafe_code)]` strictly scoped to Win32 `AttachConsole`); 16-tab `egui`/`egui_plot` desktop app (responsive perceptual US cartogram, shaded 95% CrI $R_t$ & delay-adjusted growth bands, modal `Ctrl+K` Command Palette, debounced SEIR sliders, lazy Tab 12 PPRL benchmark, multi-jurisdiction DP risk digest), 8-screen `ratatui` TUI, SitRep HTML/SVG export, and `41`-subcommand CLI |
 
 ## Controls & Keyboard Hotkeys (GUI)
 
@@ -25,7 +25,8 @@ Ships with **three execution interfaces** in a single `epiledger` binary:
 | :--- | :--- | :--- |
 | `Alt+1` – `Alt+5` | Switch to Domain Pillars 1–5 | Opens first sub-tab of selected pillar |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Cycle forward / backward across all 16 sub-tabs | Wraps across all 5 pillars |
-| `Ctrl+K` or `Ctrl+F` | Focus global `Search` bar (`Enter` jumps to match) | Global top bar |
+| `Ctrl+K` | Open modal fuzzy Command Palette across all 16 modules, cohorts, privacy masks & exports | Global modal |
+| `Ctrl+F` | Focus inline `Search` bar (`Enter` jumps to match) | Global top bar |
 | `F1` | Toggle About EpiLedger modal | Global |
 | `Escape` | Close About modal, then clear global search | Global |
 | `NCHS <=9 Mask` checkbox | Enforce `SuppressionPolicy::NchsWonderLe9` | Masks `1..=9` cases & rates across plots, cartogram tiles (`*` + hatching), tooltips, state inspector, and LLR table |
@@ -39,6 +40,7 @@ Ships with **three execution interfaces** in a single `epiledger` binary:
 | `epiledger` / `gui` | `--screenshot <OUT.png> [--screenshot-view <1\|2\|3>]` | Launch 16-tab desktop GUI or capture offscreen GPU PNG |
 | `tui` | `EPILEDGER_DB=<path>` env var | Launch 8-screen headless `ratatui` SSH terminal UI |
 | `vintages` / `analyze` | `[vintage_id]` | List SQLite vintages; run Cori $R_t$ & Farrington GLM |
+| `rt-growth` | `[vid] [delay_wk] [json] [csv]` | Delay-adjusted Cori $R_t$, $P(R_t > 1)$, growth rate $r(t)$ & doubling time $T_d$ |
 | `nowcast` / `seir-forecast` | `[vid] [delay_wk]` / `[vid] [weeks] [trajectories]` | Right-truncation nowcast & Binomial SEIR forecast |
 | `backtest-wis` / `export-sitrep` | `[vid] [horizon] [origins]` / `[vid] [out.html] [mask]` | $K=11$ WIS ensemble & standalone HTML5/SVG SitRep |
 | `dp-release` / `dp-risk-digest` | `[vid] [eps] [cap] [out.csv]` / `[campaign] [eps] [json] [csv]` | CSPRNG Discrete Laplace release & multi-jurisdiction DP $R_t$ + ICU surge comparative risk digest |
@@ -48,12 +50,12 @@ Ships with **three execution interfaces** in a single `epiledger` binary:
 | `wastewater-demix` / `antibiogram` | `[snv.csv\|builtin] [log2\|sqrt]` / `[amr.csv\|builtin] [dedup\|raw]` | Freyja $L_1$ SNV deconvolution & CLSI M39 antibiograms |
 | `fetch-nndss` / `fetch-nwss` / `fetch-delphi` / `fetch-faers` / `fetch-who` | Provider query arguments | Keyless live surveillance ingestion with SQLite cache |
 
-Run `epiledger --help` for all 40 CLI subcommands.
+Run `epiledger --help` for all 41 CLI subcommands.
 
 ## Build, Tests & Headless Validation
 
 ```bash
-cargo test --workspace --release   # 64 tests passing across all 5 crates + headless validation
+cargo test --workspace --release   # 66 tests passing across all 5 crates + headless validation
 cargo run --release -p epi-app
 cargo run --release -p epi-app -- tui
 cargo test -p epi-analytics --test headless_validation -- --nocapture

@@ -23,12 +23,14 @@ use epi_analytics::{
     builtin_three_source_tb_pertussis_crc, builtin_tnd_vaccine_study_dataset,
     builtin_wastewater_barcode_and_samples, builtin_wildfire_pm25_dlnm_dataset,
     calibrate_and_project_seir, compute_aberrations, compute_clsi_m39_antibiogram,
-    compute_cori_rt, compute_delay_adjusted_cfr, compute_disproportionality_2x2,
+    compute_cori_rt, compute_delay_adjusted_cfr, compute_delay_adjusted_rt_and_growth,
+    compute_disproportionality_2x2,
     compute_euromomo_excess_mortality, compute_kulldorff_spatial_clusters,
     compute_multi_jurisdiction_dp_risk_digest,
     compute_taylor_linearized_mean, compute_two_source_chapman, deconvolve_wastewater_timeseries,
     estimate_tnd_vaccine_effectiveness, export_bipartite_network_dot, export_dp_risk_digest_csv,
-    export_dp_risk_digest_json, export_outbreak_graphviz_dot,
+    export_dp_risk_digest_json, export_outbreak_graphviz_dot, export_rt_growth_csv,
+    export_rt_growth_json,
     fit_catalytic_seroprevalence, fit_dlnm_quasi_poisson, fit_multinomial_lineage_logistics,
     fit_negative_binomial_offspring, fit_three_source_loglinear_crc, nowcast_parametric_delay,
     parse_amr_isolates_csv, parse_cfr_incidence_deaths_csv, parse_contact_tracing_csv,
@@ -135,6 +137,7 @@ pub fn print_cli_help() {
     println!("  epiledger tui                                            Launch headless 8-view ratatui SSH terminal dashboard");
     println!("  epiledger vintages                                       List bitemporal vintages in SQLite");
     println!("  epiledger analyze [vintage_id]                           Run Cori Rt + Farrington GLM on a vintage");
+    println!("  epiledger rt-growth [vid] [delay_wk] [json] [csv]        Delay-adjusted Cori Rt, P(Rt>1), r(t) & doubling time");
     println!("  epiledger nowcast [vintage_id] [delay_wk]                Run right-truncation reporting-delay nowcast");
     println!("  epiledger seir-forecast [vid] [weeks] [trajectories]     Run scoped-parallel RK4 + stochastic SEIR forecast");
     println!("  epiledger backtest-wis [vid] [horizon] [origins]         Run K=11 WIS backtest & Inverse-WIS ensemble stacking");
@@ -259,6 +262,49 @@ pub fn run_cli(args: &[String], db_path: &Path) -> Result<(), EpiError> {
                     rt_str,
                     flag
                 );
+            }
+        }
+        "rt-growth" => {
+            let vid = args
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| "cdc_measles_2022_2026_v1".to_string());
+            let mean_delay: f64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1.6);
+            let json_out = args.get(3).map(String::as_str);
+            let csv_out = args.get(4).map(String::as_str);
+            let ds = store
+                .load_vintage(&vid)?
+                .ok_or_else(|| EpiError::Schema(format!("Vintage '{vid}' not found")))?;
+            let counts: Vec<f64> = ds.points.iter().map(|p| p.count).collect();
+            let nowcast_cfg = ParametricNowcastConfig {
+                delay_mean_weeks: mean_delay,
+                ..Default::default()
+            };
+            let report = compute_delay_adjusted_rt_and_growth(
+                &counts,
+                &CoriRtConfig::default(),
+                &nowcast_cfg,
+                4,
+            );
+            println!(
+                "Delay-Adjusted Renewal Rt & Growth Digest: {} ({} wks, delay={:.1} wk, imputed={:.1})",
+                ds.title, report.weeks_observed, report.delay_mean_weeks, report.total_imputed_unreported
+            );
+            println!(
+                "  Latest Raw Rt = {} | Delay-Adj Rt = {} | P(Rt>1) = {} | Growth r = {} /wk | Doubling/Halving Td = {}",
+                report.latest_raw_rt.map(|v| format!("{v:.2}")).unwrap_or_else(|| "--".into()),
+                report.latest_delay_adj_rt.map(|v| format!("{v:.2}")).unwrap_or_else(|| "--".into()),
+                report.latest_prob_rt_gt_1.map(|v| format!("{:.1}%", v * 100.0)).unwrap_or_else(|| "--".into()),
+                report.latest_growth_rate_per_week.map(|v| format!("{v:+.4}")).unwrap_or_else(|| "--".into()),
+                report.latest_doubling_time_days.map(|v| format!("{v:+.1} d")).unwrap_or_else(|| "--".into()),
+            );
+            if let Some(jp) = json_out {
+                export_rt_growth_json(&report, Path::new(jp))?;
+                println!("Exported Rt/Growth JSON -> {jp}");
+            }
+            if let Some(cp) = csv_out {
+                export_rt_growth_csv(&report, Path::new(cp))?;
+                println!("Exported Rt/Growth CSV -> {cp}");
             }
         }
         "nowcast" => {
