@@ -29,13 +29,15 @@ use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 use egui_plot::{Bar, BarChart, Legend, Line, Plot, PlotPoints, Points, Polygon, VLine};
 use epi_analytics::{
     build_us_state_scan_zones, builtin_multi_jurisdiction_dp_inputs_for_campaign,
-    calibrate_and_project_seir, compute_aberrations, compute_cori_rt,
+    calibrate_and_project_seir, compute_aberration_consensus, compute_aberrations, compute_cori_rt,
     compute_delay_adjusted_rt_and_growth, compute_disproportionality_2x2,
     compute_kulldorff_spatial_clusters, compute_multi_jurisdiction_dp_risk_digest,
-    compute_taylor_linearized_mean, export_dp_risk_digest_csv, export_dp_risk_digest_json,
+    compute_taylor_linearized_mean, export_aberration_consensus_csv,
+    export_aberration_consensus_json, export_dp_risk_digest_csv, export_dp_risk_digest_json,
     export_rt_growth_csv, export_rt_growth_json, nowcast_from_reporting_triangle,
     nowcast_parametric_delay, run_kulldorff_circular_scan, seir_pathogen_presets,
-    AberrationConfig, AberrationMethod, AberrationSeries, ComplexSurveyEstimate, CoriRtConfig,
+    AberrationConfig, AberrationConsensusReport, AberrationMethod, AberrationSeries,
+    ComplexSurveyEstimate, CoriRtConfig,
     CoriRtSeries, DelayAdjustedRtReport, DisproportionalitySignal, DpRiskDigestConfig,
     LonelyPsuStrategy, MultiZoneCluster, NowcastSeries, ParametricNowcastConfig, ReportingTriangle,
     SeirConfig, SeirForecastResult, SpatialClusterScore, SpatialScanInputZone,
@@ -347,6 +349,8 @@ pub struct EpiLedgerGuiApp {
     show_about_modal: bool,
     show_command_palette: bool,
     palette_query: String,
+    palette_selected_idx: usize,
+    palette_last_query: String,
     status_banner: String,
     suppression_policy: SuppressionPolicy,
 
@@ -360,6 +364,7 @@ pub struct EpiLedgerGuiApp {
     cached_rt: CoriRtSeries,
     cached_rt_growth: DelayAdjustedRtReport,
     cached_ab: AberrationSeries,
+    cached_ab_consensus: AberrationConsensusReport,
 
     // Reporting-Delay Nowcasting & SEIR Compartmental Forecasting state
     nowcast_cfg: ParametricNowcastConfig,
@@ -473,10 +478,16 @@ impl EpiLedgerGuiApp {
         let seir_cfg = SeirConfig::default();
 
         let counts: Vec<f64> = active_dataset.points.iter().map(|p| p.count).collect();
+        let labels: Vec<String> = active_dataset
+            .points
+            .iter()
+            .map(|p| p.date_label.clone())
+            .collect();
         let cached_rt = compute_cori_rt(&counts, &rt_cfg);
         let cached_rt_growth =
             compute_delay_adjusted_rt_and_growth(&counts, &rt_cfg, &nowcast_cfg, 4);
         let cached_ab = compute_aberrations(&counts, &ab_cfg);
+        let cached_ab_consensus = compute_aberration_consensus(&counts, &labels, ab_cfg.z_alpha);
         let cached_nowcast = nowcast_parametric_delay(&counts, &nowcast_cfg);
         let cached_seir = calibrate_and_project_seir(&counts, true, Some(&nowcast_cfg), &seir_cfg);
 
@@ -519,6 +530,8 @@ impl EpiLedgerGuiApp {
             show_about_modal: false,
             show_command_palette: false,
             palette_query: String::new(),
+            palette_selected_idx: 0,
+            palette_last_query: String::new(),
             status_banner: "Synchronized 5-Domain Surveillance Workbench ready (Active Cohort: US Measles 2022–2026).".to_string(),
             suppression_policy: SuppressionPolicy::Unmasked,
             active_dataset,
@@ -530,6 +543,7 @@ impl EpiLedgerGuiApp {
             cached_rt,
             cached_rt_growth,
             cached_ab,
+            cached_ab_consensus,
             nowcast_cfg,
             use_triangle_when_available: false,
             feed_nowcast_into_seir: true,
@@ -680,10 +694,18 @@ impl EpiLedgerGuiApp {
 
     fn recompute_analytics(&mut self) {
         let counts: Vec<f64> = self.active_dataset.points.iter().map(|p| p.count).collect();
+        let labels: Vec<String> = self
+            .active_dataset
+            .points
+            .iter()
+            .map(|p| p.date_label.clone())
+            .collect();
         self.cached_rt = compute_cori_rt(&counts, &self.rt_cfg);
         self.cached_rt_growth =
             compute_delay_adjusted_rt_and_growth(&counts, &self.rt_cfg, &self.nowcast_cfg, 4);
         self.cached_ab = compute_aberrations(&counts, &self.ab_cfg);
+        self.cached_ab_consensus =
+            compute_aberration_consensus(&counts, &labels, self.ab_cfg.z_alpha);
         self.recompute_seir_and_nowcast();
     }
 
@@ -865,6 +887,9 @@ impl EpiLedgerGuiApp {
         }
         if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::K)) {
             self.show_command_palette = !self.show_command_palette;
+            if self.show_command_palette {
+                self.palette_selected_idx = 0;
+            }
         }
         if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::F)) {
             self.focus_global_search = true;
@@ -1327,6 +1352,53 @@ impl EpiLedgerGuiApp {
         if dirty {
             self.recompute_analytics();
         }
+
+        ui.add_space(6.0);
+        ui.collapsing(
+            format!(
+                "4-Method Aberration Consensus: {} (Latest 4-wk max {}/4 · 3+ wks={} · Jaccard(Far,C2)={:.2})",
+                self.cached_ab_consensus.latest_tier.label(),
+                self.cached_ab_consensus.latest_4wk_max_votes,
+                self.cached_ab_consensus.consensus_3plus_weeks,
+                self.cached_ab_consensus.farrington_ears_c2_jaccard,
+            ),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(format!(
+                        "Farrington: {} | EARS-C1: {} | EARS-C2: {} | EARS-C3: {} | Dual+(>=2/4): {} wks",
+                        self.cached_ab_consensus.farrington_alerts,
+                        self.cached_ab_consensus.ears_c1_alerts,
+                        self.cached_ab_consensus.ears_c2_alerts,
+                        self.cached_ab_consensus.ears_c3_alerts,
+                        self.cached_ab_consensus.dual_plus_weeks,
+                    ));
+                    if ui.small_button("Export Consensus JSON").clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .set_file_name("epiledger_aberration_consensus.json")
+                            .save_file()
+                        {
+                            self.status_banner =
+                                match export_aberration_consensus_json(&self.cached_ab_consensus, &p) {
+                                    Ok(()) => format!("Exported Aberration Consensus JSON to {}", p.display()),
+                                    Err(e) => format!("Consensus JSON export error: {e}"),
+                                };
+                        }
+                    }
+                    if ui.small_button("Export Consensus CSV").clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .set_file_name("epiledger_aberration_consensus.csv")
+                            .save_file()
+                        {
+                            self.status_banner =
+                                match export_aberration_consensus_csv(&self.cached_ab_consensus, &p) {
+                                    Ok(()) => format!("Exported Aberration Consensus CSV to {}", p.display()),
+                                    Err(e) => format!("Consensus CSV export error: {e}"),
+                                };
+                        }
+                    }
+                });
+            },
+        );
 
         ui.add_space(6.0);
 
@@ -3261,22 +3333,144 @@ impl EpiLedgerGuiApp {
     }
 
     fn draw_command_palette_modal(&mut self, ctx: &egui::Context) {
+        #[derive(Clone)]
+        enum PaletteAction {
+            Tab(ActiveTab, &'static str),
+            Campaign(SurveillanceCampaignPreset),
+            ToggleNchs,
+            ToggleNowcastSeir,
+            ExportSitrep,
+            ExportDpJson,
+            ExportDpCsv,
+            ExportRtJson,
+            ExportRtCsv,
+            ExportConsensusJson,
+            ExportConsensusCsv,
+        }
+
         let mut open = self.show_command_palette;
-        let mut chosen_tab: Option<(ActiveTab, &'static str)> = None;
-        let mut chosen_campaign: Option<SurveillanceCampaignPreset> = None;
-        let mut toggle_nchs = false;
-        let mut toggle_nowcast_seir = false;
-        let mut export_sitrep = false;
-        let mut export_dp_json = false;
-        let mut export_dp_csv = false;
-        let mut export_rt_json = false;
-        let mut export_rt_csv = false;
+        if self.palette_query != self.palette_last_query {
+            self.palette_selected_idx = 0;
+            self.palette_last_query = self.palette_query.clone();
+        }
+
+        let q = self.palette_query.trim().to_ascii_lowercase();
+        let matches = |hay: &str| -> bool {
+            q.is_empty()
+                || q.split_whitespace()
+                    .all(|tok| hay.to_ascii_lowercase().contains(tok))
+        };
+
+        let mut entries: Vec<(String, bool, PaletteAction)> = Vec::new();
+        for &(tab, title, tags) in &ActiveTab::ALL_SEARCHABLE {
+            let hay = format!("{} {title} {tags}", tab.pillar().label());
+            if matches(&hay) {
+                entries.push((
+                    format!("[Module · {}] {title}", tab.pillar().label()),
+                    self.active_tab == tab,
+                    PaletteAction::Tab(tab, title),
+                ));
+            }
+        }
+        for preset in SurveillanceCampaignPreset::ALL {
+            let hay = format!("cohort preset {} {}", preset.label(), preset.pathogen());
+            if matches(&hay) {
+                entries.push((
+                    format!("[Cohort] {}", preset.label()),
+                    self.active_campaign == preset,
+                    PaletteAction::Campaign(preset),
+                ));
+            }
+        }
+        let static_actions = [
+            (
+                "toggle nchs wonder <=9 suppression privacy mask",
+                "[Privacy] Toggle NCHS <=9 Cell Suppression Mask",
+                PaletteAction::ToggleNchs,
+            ),
+            (
+                "toggle nowcast seir coupling reporting delay",
+                "[Model] Toggle Nowcast -> SEIR Initialization Coupling",
+                PaletteAction::ToggleNowcastSeir,
+            ),
+            (
+                "export sitrep html svg situation report",
+                "[Export] Standalone HTML5/SVG SitRep (epiledger_sitrep.html)",
+                PaletteAction::ExportSitrep,
+            ),
+            (
+                "export dp risk digest multi-jurisdiction icu surge json",
+                "[Export] Multi-Jurisdiction DP Risk Digest (.JSON)",
+                PaletteAction::ExportDpJson,
+            ),
+            (
+                "export dp risk digest multi-jurisdiction icu surge csv",
+                "[Export] Multi-Jurisdiction DP Risk Digest (.CSV)",
+                PaletteAction::ExportDpCsv,
+            ),
+            (
+                "export delay-adjusted rt growth rate doubling time json",
+                "[Export] Delay-Adjusted Rt & Doubling-Time Digest (.JSON)",
+                PaletteAction::ExportRtJson,
+            ),
+            (
+                "export delay-adjusted rt growth rate doubling time csv",
+                "[Export] Delay-Adjusted Rt & Doubling-Time Digest (.CSV)",
+                PaletteAction::ExportRtCsv,
+            ),
+            (
+                "export 4-method aberration consensus farrington ears c1 c2 c3 jaccard json",
+                "[Export] 4-Method Aberration Consensus Audit (.JSON)",
+                PaletteAction::ExportConsensusJson,
+            ),
+            (
+                "export 4-method aberration consensus farrington ears c1 c2 c3 jaccard csv",
+                "[Export] 4-Method Aberration Consensus Audit (.CSV)",
+                PaletteAction::ExportConsensusCsv,
+            ),
+        ];
+        for (hay, label, act) in static_actions {
+            if matches(hay) || matches(label) {
+                entries.push((label.to_string(), false, act));
+            }
+        }
+
+        if entries.is_empty() {
+            self.palette_selected_idx = 0;
+        } else {
+            self.palette_selected_idx = self.palette_selected_idx.min(entries.len() - 1);
+        }
+
+        let (key_down, key_up, key_enter) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::Enter),
+            )
+        });
+        let nav_moved = key_down || key_up;
+        if !entries.is_empty() {
+            if key_down {
+                self.palette_selected_idx = (self.palette_selected_idx + 1) % entries.len();
+            } else if key_up {
+                self.palette_selected_idx = if self.palette_selected_idx == 0 {
+                    entries.len() - 1
+                } else {
+                    self.palette_selected_idx - 1
+                };
+            }
+        }
+
+        let mut triggered: Option<PaletteAction> = None;
+        if key_enter && !entries.is_empty() {
+            triggered = Some(entries[self.palette_selected_idx].2.clone());
+        }
 
         egui::Window::new("EpiLedger Command Palette (Ctrl+K)")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(540.0)
+            .default_width(560.0)
             .anchor(egui::Align2::CENTER_TOP, [0.0, 60.0])
             .show(ctx, |ui| {
                 let resp = ui.add(
@@ -3285,194 +3479,166 @@ impl EpiLedgerGuiApp {
                         .hint_text("Jump to 16 modules, switch cohort preset, toggle NCHS <=9 mask, or export digests..."),
                 );
                 resp.request_focus();
+                ui.weak("Tip: Use Up/Down + Enter to execute, Esc to close.");
                 ui.separator();
 
-                let q = self.palette_query.trim().to_ascii_lowercase();
-                let matches = |hay: &str| -> bool {
-                    q.is_empty()
-                        || q.split_whitespace()
-                            .all(|tok| hay.to_ascii_lowercase().contains(tok))
-                };
-
                 egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                    for &(tab, title, tags) in &ActiveTab::ALL_SEARCHABLE {
-                        let hay = format!("{} {title} {tags}", tab.pillar().label());
-                        if matches(&hay)
-                            && ui
-                                .selectable_label(
-                                    self.active_tab == tab,
-                                    format!("[Module · {}] {title}", tab.pillar().label()),
-                                )
-                                .clicked()
-                        {
-                            chosen_tab = Some((tab, title));
+                    if entries.is_empty() {
+                        ui.weak("No matching commands.");
+                    } else {
+                        for (idx, (label, is_active, act)) in entries.iter().enumerate() {
+                            let is_kbd_sel = idx == self.palette_selected_idx;
+                            let mut text = RichText::new(label);
+                            if is_kbd_sel {
+                                text = text.strong().color(Color32::from_rgb(250, 204, 21));
+                            }
+                            let row = ui.selectable_label(is_kbd_sel || *is_active, text);
+                            if nav_moved && is_kbd_sel {
+                                row.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            if row.clicked() {
+                                self.palette_selected_idx = idx;
+                                triggered = Some(act.clone());
+                            }
                         }
-                    }
-
-                    ui.separator();
-                    for preset in SurveillanceCampaignPreset::ALL {
-                        let hay = format!("cohort preset {} {}", preset.label(), preset.pathogen());
-                        if matches(&hay)
-                            && ui
-                                .selectable_label(
-                                    self.active_campaign == preset,
-                                    format!("[Cohort] {}", preset.label()),
-                                )
-                                .clicked()
-                        {
-                            chosen_campaign = Some(preset);
-                        }
-                    }
-
-                    ui.separator();
-                    if matches("toggle nchs wonder <=9 suppression privacy mask")
-                        && ui.button("[Privacy] Toggle NCHS <=9 Cell Suppression Mask").clicked()
-                    {
-                        toggle_nchs = true;
-                    }
-                    if matches("toggle nowcast seir coupling reporting delay")
-                        && ui.button("[Model] Toggle Nowcast -> SEIR Initialization Coupling").clicked()
-                    {
-                        toggle_nowcast_seir = true;
-                    }
-                    if matches("export sitrep html svg situation report")
-                        && ui.button("[Export] Standalone HTML5/SVG SitRep (epiledger_sitrep.html)").clicked()
-                    {
-                        export_sitrep = true;
-                    }
-                    if matches("export dp risk digest multi-jurisdiction icu surge json")
-                        && ui.button("[Export] Multi-Jurisdiction DP Risk Digest (.JSON)").clicked()
-                    {
-                        export_dp_json = true;
-                    }
-                    if matches("export dp risk digest multi-jurisdiction icu surge csv")
-                        && ui.button("[Export] Multi-Jurisdiction DP Risk Digest (.CSV)").clicked()
-                    {
-                        export_dp_csv = true;
-                    }
-                    if matches("export delay-adjusted rt growth rate doubling time json")
-                        && ui.button("[Export] Delay-Adjusted Rt & Doubling-Time Digest (.JSON)").clicked()
-                    {
-                        export_rt_json = true;
-                    }
-                    if matches("export delay-adjusted rt growth rate doubling time csv")
-                        && ui.button("[Export] Delay-Adjusted Rt & Doubling-Time Digest (.CSV)").clicked()
-                    {
-                        export_rt_csv = true;
                     }
                 });
             });
 
-        if let Some((tab, title)) = chosen_tab {
-            self.active_tab = tab;
-            self.status_banner = format!("Command Palette -> {title}");
-            open = false;
-        }
-        if let Some(preset) = chosen_campaign {
-            self.apply_campaign_preset(preset);
-            open = false;
-        }
-        if toggle_nchs {
-            self.suppression_policy = if self.suppression_policy == SuppressionPolicy::NchsWonderLe9 {
-                SuppressionPolicy::Unmasked
-            } else {
-                SuppressionPolicy::NchsWonderLe9
-            };
-            self.status_banner = format!("Suppression policy: {:?}", self.suppression_policy);
-            open = false;
-        }
-        if toggle_nowcast_seir {
-            self.feed_nowcast_into_seir = !self.feed_nowcast_into_seir;
-            self.recompute_seir_and_nowcast();
-            self.status_banner = format!(
-                "Nowcast -> SEIR coupling: {}",
-                if self.feed_nowcast_into_seir { "ON" } else { "OFF" }
-            );
-            open = false;
-        }
-        if export_sitrep {
-            if let Some(ref bt) = self.scoring_sitrep.cached_backtest {
-                let ctx_sr = SitRepContext {
-                    dataset: &self.active_dataset,
-                    suppression_policy: self.suppression_policy,
-                    rt_series: &self.cached_rt,
-                    ab_series: &self.cached_ab,
-                    nowcast: &self.cached_nowcast,
-                    backtest: bt,
-                    spatial_clusters: &self.cached_zone_clusters,
-                };
-                let html = render_standalone_sitrep_html(&ctx_sr);
-                match std::fs::write("epiledger_sitrep.html", html) {
-                    Ok(()) => {
-                        self.status_banner =
-                            "Exported standalone SitRep to epiledger_sitrep.html".to_string();
-                    }
-                    Err(e) => self.status_banner = format!("SitRep export error: {e}"),
+        if let Some(action) = triggered {
+            match action {
+                PaletteAction::Tab(tab, title) => {
+                    self.active_tab = tab;
+                    self.status_banner = format!("Command Palette -> {title}");
                 }
-            } else {
-                self.status_banner =
-                    "Open Tab 10 (WIS Scoring & SitRep) once to populate backtest before exporting SitRep."
-                        .to_string();
-            }
-            open = false;
-        }
-        if export_dp_json || export_dp_csv {
-            let inputs = builtin_multi_jurisdiction_dp_inputs_for_campaign(self.active_campaign);
-            match compute_multi_jurisdiction_dp_risk_digest(
-                &inputs,
-                &DpRiskDigestConfig {
-                    cori_cfg: self.rt_cfg,
-                    ..Default::default()
-                },
-            ) {
-                Ok(digest) => {
-                    let res = if export_dp_json {
-                        let json = export_dp_risk_digest_json(&digest);
-                        std::fs::write("epiledger_dp_risk_digest.json", json).map(|()| {
-                            "Exported DP Risk Digest to epiledger_dp_risk_digest.json".to_string()
-                        })
+                PaletteAction::Campaign(preset) => {
+                    self.apply_campaign_preset(preset);
+                }
+                PaletteAction::ToggleNchs => {
+                    self.suppression_policy = if self.suppression_policy == SuppressionPolicy::NchsWonderLe9 {
+                        SuppressionPolicy::Unmasked
                     } else {
-                        let csv = export_dp_risk_digest_csv(&digest);
-                        std::fs::write("epiledger_dp_risk_digest.csv", csv).map(|()| {
-                            "Exported DP Risk Digest to epiledger_dp_risk_digest.csv".to_string()
-                        })
+                        SuppressionPolicy::NchsWonderLe9
                     };
-                    match res {
-                        Ok(msg) => self.status_banner = msg,
-                        Err(e) => self.status_banner = format!("DP Risk Digest export error: {e}"),
+                    self.status_banner = format!("Suppression policy: {:?}", self.suppression_policy);
+                }
+                PaletteAction::ToggleNowcastSeir => {
+                    self.feed_nowcast_into_seir = !self.feed_nowcast_into_seir;
+                    self.recompute_seir_and_nowcast();
+                    self.status_banner = format!(
+                        "Nowcast -> SEIR coupling: {}",
+                        if self.feed_nowcast_into_seir { "ON" } else { "OFF" }
+                    );
+                }
+                PaletteAction::ExportSitrep => {
+                    if let Some(ref bt) = self.scoring_sitrep.cached_backtest {
+                        let ctx_sr = SitRepContext {
+                            dataset: &self.active_dataset,
+                            suppression_policy: self.suppression_policy,
+                            rt_series: &self.cached_rt,
+                            ab_series: &self.cached_ab,
+                            nowcast: &self.cached_nowcast,
+                            backtest: bt,
+                            spatial_clusters: &self.cached_zone_clusters,
+                        };
+                        let html = render_standalone_sitrep_html(&ctx_sr);
+                        match std::fs::write("epiledger_sitrep.html", html) {
+                            Ok(()) => {
+                                self.status_banner =
+                                    "Exported standalone SitRep to epiledger_sitrep.html".to_string();
+                            }
+                            Err(e) => self.status_banner = format!("SitRep export error: {e}"),
+                        }
+                    } else {
+                        self.status_banner =
+                            "Open Tab 10 (WIS Scoring & SitRep) once to populate backtest before exporting SitRep."
+                                .to_string();
                     }
                 }
-                Err(e) => {
-                    self.status_banner = format!("DP Risk Digest computation error: {e}");
+                PaletteAction::ExportDpJson | PaletteAction::ExportDpCsv => {
+                    let is_json = matches!(action, PaletteAction::ExportDpJson);
+                    let inputs = builtin_multi_jurisdiction_dp_inputs_for_campaign(self.active_campaign);
+                    match compute_multi_jurisdiction_dp_risk_digest(
+                        &inputs,
+                        &DpRiskDigestConfig {
+                            cori_cfg: self.rt_cfg,
+                            ..Default::default()
+                        },
+                    ) {
+                        Ok(digest) => {
+                            let res = if is_json {
+                                let json = export_dp_risk_digest_json(&digest);
+                                std::fs::write("epiledger_dp_risk_digest.json", json).map(|()| {
+                                    "Exported DP Risk Digest to epiledger_dp_risk_digest.json".to_string()
+                                })
+                            } else {
+                                let csv = export_dp_risk_digest_csv(&digest);
+                                std::fs::write("epiledger_dp_risk_digest.csv", csv).map(|()| {
+                                    "Exported DP Risk Digest to epiledger_dp_risk_digest.csv".to_string()
+                                })
+                            };
+                            match res {
+                                Ok(msg) => self.status_banner = msg,
+                                Err(e) => self.status_banner = format!("DP Risk Digest export error: {e}"),
+                            }
+                        }
+                        Err(e) => {
+                            self.status_banner = format!("DP Risk Digest computation error: {e}");
+                        }
+                    }
                 }
-            }
-            open = false;
-        }
-        if export_rt_json {
-            match export_rt_growth_json(
-                &self.cached_rt_growth,
-                std::path::Path::new("epiledger_rt_growth.json"),
-            ) {
-                Ok(()) => {
-                    self.status_banner =
-                        "Exported Delay-Adjusted Rt & Growth Digest to epiledger_rt_growth.json"
-                            .to_string();
+                PaletteAction::ExportRtJson => {
+                    match export_rt_growth_json(
+                        &self.cached_rt_growth,
+                        std::path::Path::new("epiledger_rt_growth.json"),
+                    ) {
+                        Ok(()) => {
+                            self.status_banner =
+                                "Exported Delay-Adjusted Rt & Growth Digest to epiledger_rt_growth.json"
+                                    .to_string();
+                        }
+                        Err(e) => self.status_banner = format!("Rt/Growth JSON export error: {e}"),
+                    }
                 }
-                Err(e) => self.status_banner = format!("Rt/Growth JSON export error: {e}"),
-            }
-            open = false;
-        }
-        if export_rt_csv {
-            match export_rt_growth_csv(
-                &self.cached_rt_growth,
-                std::path::Path::new("epiledger_rt_growth.csv"),
-            ) {
-                Ok(()) => {
-                    self.status_banner =
-                        "Exported Delay-Adjusted Rt & Growth Digest to epiledger_rt_growth.csv"
-                            .to_string();
+                PaletteAction::ExportRtCsv => {
+                    match export_rt_growth_csv(
+                        &self.cached_rt_growth,
+                        std::path::Path::new("epiledger_rt_growth.csv"),
+                    ) {
+                        Ok(()) => {
+                            self.status_banner =
+                                "Exported Delay-Adjusted Rt & Growth Digest to epiledger_rt_growth.csv"
+                                    .to_string();
+                        }
+                        Err(e) => self.status_banner = format!("Rt/Growth CSV export error: {e}"),
+                    }
                 }
-                Err(e) => self.status_banner = format!("Rt/Growth CSV export error: {e}"),
+                PaletteAction::ExportConsensusJson => {
+                    match export_aberration_consensus_json(
+                        &self.cached_ab_consensus,
+                        std::path::Path::new("epiledger_aberration_consensus.json"),
+                    ) {
+                        Ok(()) => {
+                            self.status_banner =
+                                "Exported 4-Method Aberration Consensus to epiledger_aberration_consensus.json"
+                                    .to_string();
+                        }
+                        Err(e) => self.status_banner = format!("Consensus JSON export error: {e}"),
+                    }
+                }
+                PaletteAction::ExportConsensusCsv => {
+                    match export_aberration_consensus_csv(
+                        &self.cached_ab_consensus,
+                        std::path::Path::new("epiledger_aberration_consensus.csv"),
+                    ) {
+                        Ok(()) => {
+                            self.status_banner =
+                                "Exported 4-Method Aberration Consensus to epiledger_aberration_consensus.csv"
+                                    .to_string();
+                        }
+                        Err(e) => self.status_banner = format!("Consensus CSV export error: {e}"),
+                    }
+                }
             }
             open = false;
         }
@@ -3734,6 +3900,18 @@ mod tests {
 
         step_key(&mut app, egui::Key::K, egui::Modifiers::CTRL);
         assert!(app.show_command_palette);
+        assert_eq!(app.cached_ab_consensus.weeks_observed, app.active_dataset.points.len());
+
+        // ArrowDown selects item index 1 (SeirNowcast) and Enter activates it & closes palette
+        step_key(&mut app, egui::Key::ArrowDown, egui::Modifiers::NONE);
+        assert_eq!(app.palette_selected_idx, 1);
+        step_key(&mut app, egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(!app.show_command_palette);
+        assert_eq!(app.active_tab, ActiveTab::SeirNowcast);
+
+        step_key(&mut app, egui::Key::K, egui::Modifiers::CTRL);
+        assert!(app.show_command_palette);
+        assert_eq!(app.palette_selected_idx, 0);
 
         step_key(&mut app, egui::Key::Escape, egui::Modifiers::NONE);
         assert!(!app.show_command_palette);

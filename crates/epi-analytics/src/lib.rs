@@ -38,7 +38,9 @@ pub mod survey_weights;
 pub mod wastewater_demix;
 
 pub use aberration::{
-    compute_aberrations, AberrationConfig, AberrationMethod, AberrationPoint, AberrationSeries,
+    compute_aberration_consensus, compute_aberrations, export_aberration_consensus_csv,
+    export_aberration_consensus_json, AberrationConfig, AberrationConsensusPoint,
+    AberrationConsensusReport, AberrationMethod, AberrationPoint, AberrationSeries, ConsensusTier,
 };
 pub use amr_antibiogram::{
     builtin_hospital_amr_isolates, compute_clsi_m39_antibiogram, parse_amr_isolates_csv,

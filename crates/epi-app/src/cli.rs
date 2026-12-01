@@ -22,13 +22,15 @@ use epi_analytics::{
     builtin_respiratory_lineage_table, builtin_superspreading_outbreak_records,
     builtin_three_source_tb_pertussis_crc, builtin_tnd_vaccine_study_dataset,
     builtin_wastewater_barcode_and_samples, builtin_wildfire_pm25_dlnm_dataset,
-    calibrate_and_project_seir, compute_aberrations, compute_clsi_m39_antibiogram,
+    calibrate_and_project_seir, compute_aberration_consensus, compute_aberrations,
+    compute_clsi_m39_antibiogram,
     compute_cori_rt, compute_delay_adjusted_cfr, compute_delay_adjusted_rt_and_growth,
     compute_disproportionality_2x2,
     compute_euromomo_excess_mortality, compute_kulldorff_spatial_clusters,
     compute_multi_jurisdiction_dp_risk_digest,
     compute_taylor_linearized_mean, compute_two_source_chapman, deconvolve_wastewater_timeseries,
-    estimate_tnd_vaccine_effectiveness, export_bipartite_network_dot, export_dp_risk_digest_csv,
+    estimate_tnd_vaccine_effectiveness, export_aberration_consensus_csv,
+    export_aberration_consensus_json, export_bipartite_network_dot, export_dp_risk_digest_csv,
     export_dp_risk_digest_json, export_outbreak_graphviz_dot, export_rt_growth_csv,
     export_rt_growth_json,
     fit_catalytic_seroprevalence, fit_dlnm_quasi_poisson, fit_multinomial_lineage_logistics,
@@ -137,6 +139,7 @@ pub fn print_cli_help() {
     println!("  epiledger tui                                            Launch headless 8-view ratatui SSH terminal dashboard");
     println!("  epiledger vintages                                       List bitemporal vintages in SQLite");
     println!("  epiledger analyze [vintage_id]                           Run Cori Rt + Farrington GLM on a vintage");
+    println!("  epiledger aberration-consensus [vid] [z] [json] [csv]    Run 4-method Farrington + EARS C1/C2/C3 consensus");
     println!("  epiledger rt-growth [vid] [delay_wk] [json] [csv]        Delay-adjusted Cori Rt, P(Rt>1), r(t) & doubling time");
     println!("  epiledger nowcast [vintage_id] [delay_wk]                Run right-truncation reporting-delay nowcast");
     println!("  epiledger seir-forecast [vid] [weeks] [trajectories]     Run scoped-parallel RK4 + stochastic SEIR forecast");
@@ -262,6 +265,57 @@ pub fn run_cli(args: &[String], db_path: &Path) -> Result<(), EpiError> {
                     rt_str,
                     flag
                 );
+            }
+        }
+        "aberration-consensus" => {
+            let vid = args
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| "cdc_measles_2022_2026_v1".to_string());
+            let z_alpha: f64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2.58);
+            let json_out = args.get(3).map(String::as_str);
+            let csv_out = args.get(4).map(String::as_str);
+            let ds = store
+                .load_vintage(&vid)?
+                .ok_or_else(|| EpiError::Schema(format!("Vintage '{vid}' not found")))?;
+            let counts: Vec<f64> = ds.points.iter().map(|p| p.count).collect();
+            let labels: Vec<String> = ds.points.iter().map(|p| p.date_label.clone()).collect();
+            let report = compute_aberration_consensus(&counts, &labels, z_alpha);
+            println!(
+                "4-Method Aberration Consensus: {} ({} wks, z_alpha={:.2}, Latest={})",
+                ds.title,
+                report.weeks_observed,
+                report.z_alpha,
+                report.latest_tier.label()
+            );
+            println!(
+                "  Alerts: Farrington={} | EARS-C1={} | EARS-C2={} | EARS-C3={} | 3+ Consensus={} wks | Jaccard(Far,C2)={:.3}",
+                report.farrington_alerts,
+                report.ears_c1_alerts,
+                report.ears_c2_alerts,
+                report.ears_c3_alerts,
+                report.consensus_3plus_weeks,
+                report.farrington_ears_c2_jaccard
+            );
+            for pt in report.points.iter().rev().take(8).collect::<Vec<_>>().into_iter().rev() {
+                println!(
+                    "  {:<12} obs={:>6.0}  votes={}/4 ({})  max_ratio={}",
+                    pt.date_label,
+                    pt.observed_count,
+                    pt.vote_count,
+                    pt.tier.label(),
+                    pt.max_exceedance_ratio
+                        .map(|r| format!("{r:.2}x"))
+                        .unwrap_or_else(|| "--".into())
+                );
+            }
+            if let Some(jp) = json_out {
+                export_aberration_consensus_json(&report, Path::new(jp))?;
+                println!("Exported Aberration Consensus JSON -> {jp}");
+            }
+            if let Some(cp) = csv_out {
+                export_aberration_consensus_csv(&report, Path::new(cp))?;
+                println!("Exported Aberration Consensus CSV -> {cp}");
             }
         }
         "rt-growth" => {
