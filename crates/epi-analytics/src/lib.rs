@@ -78,9 +78,13 @@ pub use euromomo_mortality::{
     ExcessMortalityResult, MortalityBaselineMode, WeeklyMortalityDataset, WeeklyMortalityRow,
 };
 pub use forecast_scoring::{
-    combine_median_ensemble, combine_weighted_ensemble, compute_wis_11,
-    run_rolling_wis_backtest_and_ensemble, BacktestConfig, EnsembleBacktestResult, ModelScorecard,
-    QuantileForecast23, StackedHorizonStep, FORECAST_HUB_QUANTILES, WIS_ALPHAS_11,
+    combine_median_ensemble, combine_weighted_ensemble, compute_diebold_mariano_hac,
+    compute_pit_uniformity, compute_quantile_pit, compute_wis_11, export_forecast_calibration_csv,
+    export_forecast_calibration_json, format_forecast_calibration_csv,
+    run_forecast_calibration_audit, run_rolling_wis_backtest_and_ensemble, BacktestConfig,
+    EnsembleBacktestResult, ForecastCalibrationAudit, HorizonSkillRow, ModelCalibrationDiagnostics,
+    ModelScorecard, PitHistogramSummary, QuantileForecast23, StackedHorizonStep,
+    FORECAST_HUB_QUANTILES, WIS_ALPHAS_11,
 };
 pub use lineage_logistics::{
     builtin_respiratory_lineage_table, fit_multinomial_lineage_logistics, parse_lineage_counts_csv,

@@ -17,8 +17,10 @@ use crate::sitrep_export::{render_standalone_sitrep_html, SitRepContext};
 use eframe::egui::{self, Color32, RichText};
 use egui_plot::{Bar, BarChart, Legend, Line, Plot, PlotPoints};
 use epi_analytics::{
-    run_rolling_wis_backtest_and_ensemble, AberrationSeries, BacktestConfig, CoriRtConfig,
-    CoriRtSeries, EnsembleBacktestResult, MultiZoneCluster, NowcastSeries, SeirConfig,
+    export_forecast_calibration_csv, export_forecast_calibration_json,
+    run_forecast_calibration_audit, run_rolling_wis_backtest_and_ensemble, AberrationSeries,
+    BacktestConfig, CoriRtConfig, CoriRtSeries, EnsembleBacktestResult, ForecastCalibrationAudit,
+    MultiZoneCluster, NowcastSeries, SeirConfig,
 };
 use epi_core::{SuppressionPolicy, TimeSeriesDataset};
 
@@ -27,6 +29,7 @@ pub struct ScoringSitrepWorkbenchState {
     pub sitrep_out_path: String,
     pub last_vintage_id: String,
     pub cached_backtest: Option<EnsembleBacktestResult>,
+    pub cached_calibration: Option<ForecastCalibrationAudit>,
 }
 
 impl ScoringSitrepWorkbenchState {
@@ -43,12 +46,14 @@ impl ScoringSitrepWorkbenchState {
         };
         let counts: Vec<f64> = dataset.points.iter().map(|p| p.count).collect();
         let cached_backtest = run_rolling_wis_backtest_and_ensemble(&counts, &cfg, seir_cfg).ok();
+        let cached_calibration = run_forecast_calibration_audit(&counts, &cfg, seir_cfg).ok();
 
         Self {
             cfg,
             sitrep_out_path: "epiledger_sitrep.html".to_string(),
             last_vintage_id: dataset.vintage_id.clone(),
             cached_backtest,
+            cached_calibration,
         }
     }
 
@@ -62,6 +67,7 @@ impl ScoringSitrepWorkbenchState {
         self.cfg.si_sd_days = rt_cfg.si_sd_days;
         self.last_vintage_id = dataset.vintage_id.clone();
         let counts: Vec<f64> = dataset.points.iter().map(|p| p.count).collect();
+        self.cached_calibration = run_forecast_calibration_audit(&counts, &self.cfg, seir_cfg).ok();
         match run_rolling_wis_backtest_and_ensemble(&counts, &self.cfg, seir_cfg) {
             Ok(res) => {
                 self.cached_backtest = Some(res);
@@ -425,6 +431,75 @@ impl ScoringSitrepWorkbenchState {
                         }
                     });
             });
+
+            if let Some(ref cal) = self.cached_calibration {
+                ui.add_space(6.0);
+                ui.group(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(format!(
+                            "Diebold-Mariano HAC Skill & 10-Bin PIT Calibration Audit ({} evals)",
+                            cal.total_evaluations
+                        ));
+                        if ui.small_button("Export Calibration JSON").clicked() {
+                            if let Some(p) = rfd::FileDialog::new()
+                                .set_file_name("epiledger_forecast_calibration_audit.json")
+                                .save_file()
+                            {
+                                *status_banner =
+                                    match export_forecast_calibration_json(cal, &p) {
+                                        Ok(()) => format!(
+                                            "Exported Forecast Calibration Audit JSON to {}",
+                                            p.display()
+                                        ),
+                                        Err(e) => format!("Calibration JSON export error: {e}"),
+                                    };
+                            }
+                        }
+                        if ui.small_button("Export Calibration CSV").clicked() {
+                            if let Some(p) = rfd::FileDialog::new()
+                                .set_file_name("epiledger_forecast_calibration_audit.csv")
+                                .save_file()
+                            {
+                                *status_banner =
+                                    match export_forecast_calibration_csv(cal, &p) {
+                                        Ok(()) => format!(
+                                            "Exported Forecast Calibration Audit CSV to {}",
+                                            p.display()
+                                        ),
+                                        Err(e) => format!("Calibration CSV export error: {e}"),
+                                    };
+                            }
+                        }
+                    });
+                    egui::Grid::new("dm_pit_calibration_grid")
+                        .striped(true)
+                        .min_col_width(68.0)
+                        .show(ui, |ui| {
+                            ui.strong("Model");
+                            ui.strong("Skill %");
+                            ui.strong("DM Stat");
+                            ui.strong("DM p");
+                            ui.strong("80% Cov");
+                            ui.strong("Mean PIT");
+                            ui.strong("PIT Chi2");
+                            ui.strong("PIT p");
+                            ui.strong("Calibration Regime");
+                            ui.end_row();
+                            for m in &cal.models {
+                                ui.monospace(&m.model_label);
+                                ui.monospace(format!("{:+.1}%", m.skill_score_pct));
+                                ui.monospace(format!("{:+.2}", m.dm_stat_vs_naive));
+                                ui.monospace(format!("{:.4}", m.dm_two_sided_p));
+                                ui.monospace(format!("{:.1}%", m.coverage_80_pct));
+                                ui.monospace(format!("{:.3}", m.pit.mean_pit));
+                                ui.monospace(format!("{:.2}", m.pit.pit_chi_square));
+                                ui.monospace(format!("{:.4}", m.pit.pit_p_value));
+                                ui.label(&m.pit.calibration_regime);
+                                ui.end_row();
+                            }
+                        });
+                });
+            }
         }
     }
 }

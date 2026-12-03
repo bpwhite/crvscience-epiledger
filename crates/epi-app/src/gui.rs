@@ -34,6 +34,7 @@ use epi_analytics::{
     compute_kulldorff_spatial_clusters, compute_multi_jurisdiction_dp_risk_digest,
     compute_taylor_linearized_mean, export_aberration_consensus_csv,
     export_aberration_consensus_json, export_dp_risk_digest_csv, export_dp_risk_digest_json,
+    export_forecast_calibration_csv, export_forecast_calibration_json,
     export_rt_growth_csv, export_rt_growth_json, nowcast_from_reporting_triangle,
     nowcast_parametric_delay, run_kulldorff_circular_scan, seir_pathogen_presets,
     AberrationConfig, AberrationConsensusReport, AberrationMethod, AberrationSeries,
@@ -3346,6 +3347,8 @@ impl EpiLedgerGuiApp {
             ExportRtCsv,
             ExportConsensusJson,
             ExportConsensusCsv,
+            ExportForecastCalibrationJson,
+            ExportForecastCalibrationCsv,
         }
 
         let mut open = self.show_command_palette;
@@ -3427,6 +3430,16 @@ impl EpiLedgerGuiApp {
                 "export 4-method aberration consensus farrington ears c1 c2 c3 jaccard csv",
                 "[Export] 4-Method Aberration Consensus Audit (.CSV)",
                 PaletteAction::ExportConsensusCsv,
+            ),
+            (
+                "export forecast calibration audit diebold mariano pit uniformity skill json",
+                "[Export] Forecast Calibration, Diebold-Mariano & PIT Audit (.JSON)",
+                PaletteAction::ExportForecastCalibrationJson,
+            ),
+            (
+                "export forecast calibration audit diebold mariano pit uniformity skill csv",
+                "[Export] Forecast Calibration, Diebold-Mariano & PIT Audit (.CSV)",
+                PaletteAction::ExportForecastCalibrationCsv,
             ),
         ];
         for (hay, label, act) in static_actions {
@@ -3637,6 +3650,46 @@ impl EpiLedgerGuiApp {
                                     .to_string();
                         }
                         Err(e) => self.status_banner = format!("Consensus CSV export error: {e}"),
+                    }
+                }
+                PaletteAction::ExportForecastCalibrationJson => {
+                    if let Some(ref cal) = self.scoring_sitrep.cached_calibration {
+                        match export_forecast_calibration_json(
+                            cal,
+                            std::path::Path::new("epiledger_forecast_calibration_audit.json"),
+                        ) {
+                            Ok(()) => {
+                                self.status_banner =
+                                    "Exported Forecast Calibration & Diebold-Mariano Audit to epiledger_forecast_calibration_audit.json"
+                                        .to_string();
+                            }
+                            Err(e) => {
+                                self.status_banner = format!("Calibration JSON export error: {e}")
+                            }
+                        }
+                    } else {
+                        self.status_banner =
+                            "Forecast Calibration Audit unavailable for current series.".to_string();
+                    }
+                }
+                PaletteAction::ExportForecastCalibrationCsv => {
+                    if let Some(ref cal) = self.scoring_sitrep.cached_calibration {
+                        match export_forecast_calibration_csv(
+                            cal,
+                            std::path::Path::new("epiledger_forecast_calibration_audit.csv"),
+                        ) {
+                            Ok(()) => {
+                                self.status_banner =
+                                    "Exported Forecast Calibration & Diebold-Mariano Audit to epiledger_forecast_calibration_audit.csv"
+                                        .to_string();
+                            }
+                            Err(e) => {
+                                self.status_banner = format!("Calibration CSV export error: {e}")
+                            }
+                        }
+                    } else {
+                        self.status_banner =
+                            "Forecast Calibration Audit unavailable for current series.".to_string();
                     }
                 }
             }

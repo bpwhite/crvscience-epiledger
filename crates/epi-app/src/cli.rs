@@ -31,7 +31,8 @@ use epi_analytics::{
     compute_taylor_linearized_mean, compute_two_source_chapman, deconvolve_wastewater_timeseries,
     estimate_tnd_vaccine_effectiveness, export_aberration_consensus_csv,
     export_aberration_consensus_json, export_bipartite_network_dot, export_dp_risk_digest_csv,
-    export_dp_risk_digest_json, export_outbreak_graphviz_dot, export_rt_growth_csv,
+    export_dp_risk_digest_json, export_forecast_calibration_csv, export_forecast_calibration_json,
+    export_outbreak_graphviz_dot, export_rt_growth_csv,
     export_rt_growth_json,
     fit_catalytic_seroprevalence, fit_dlnm_quasi_poisson, fit_multinomial_lineage_logistics,
     fit_negative_binomial_offspring, fit_three_source_loglinear_crc, nowcast_parametric_delay,
@@ -40,7 +41,8 @@ use epi_analytics::{
     parse_lineage_counts_csv, project_competing_risk_hospital_surge,
     project_hospital_surge_from_seir,
     parse_serosurvey_csv, parse_wastewater_snv_csv, parse_weekly_mortality_csv,
-    reconstruct_outbreak_tree, run_kulldorff_circular_scan, run_rolling_wis_backtest_and_ensemble,
+    reconstruct_outbreak_tree, run_forecast_calibration_audit, run_kulldorff_circular_scan,
+    run_rolling_wis_backtest_and_ensemble,
     AberrationConfig, AberrationMethod, AntibiogramConfig, BacktestConfig, CatalyticModelKind,
     CoriRtConfig, DelayCfrConfig, DepthWeighting, DlnmConfig, DpRiskDigestConfig,
     ExcessMortalityConfig,
@@ -144,6 +146,7 @@ pub fn print_cli_help() {
     println!("  epiledger nowcast [vintage_id] [delay_wk]                Run right-truncation reporting-delay nowcast");
     println!("  epiledger seir-forecast [vid] [weeks] [trajectories]     Run scoped-parallel RK4 + stochastic SEIR forecast");
     println!("  epiledger backtest-wis [vid] [horizon] [origins]         Run K=11 WIS backtest & Inverse-WIS ensemble stacking");
+    println!("  epiledger forecast-audit [vid] [h] [orig] [json] [csv]   Diebold-Mariano HAC skill, 10-bin PIT & horizon decay audit");
     println!("  epiledger export-sitrep [vid] [out.html] [mask]          Export standalone zero-JS HTML5/SVG Situation Report");
     println!("  epiledger dp-release [vid] [eps] [cap] [out.csv]         Release Discrete Laplace DP series & log SQLite budget");
     println!("  epiledger dp-risk-digest [campaign] [eps] [json] [csv]   Compare multi-jurisdiction DP Rt & ICU surge risk");
@@ -438,6 +441,73 @@ pub fn run_cli(args: &[String], db_path: &Path) -> Result<(), EpiError> {
                     s.infectious,
                     s.effective_rt
                 );
+            }
+        }
+        "forecast-audit" => {
+            let vid = args
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| "cdc_measles_2022_2026_v1".to_string());
+            let horizon: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(4);
+            let origins: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(14);
+            let ds = store
+                .load_vintage(&vid)?
+                .ok_or_else(|| EpiError::Schema(format!("Vintage '{vid}' not found")))?;
+            let counts: Vec<f64> = ds.points.iter().map(|p| p.count).collect();
+            let bt_cfg = BacktestConfig {
+                horizon_weeks: horizon,
+                num_origins: origins,
+                ..Default::default()
+            };
+            let audit =
+                run_forecast_calibration_audit(&counts, &bt_cfg, &SeirConfig::default())?;
+            println!(
+                "Probabilistic Forecast Calibration & Skill Audit: {} ({} origins x {}w = {} evals) | Best={}",
+                ds.title,
+                audit.origins_evaluated,
+                audit.horizon_weeks,
+                audit.total_evaluations,
+                audit.best_model_label
+            );
+            println!(
+                "{:<30} {:>8} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7}  {}",
+                "MODEL", "MEAN_WIS", "REL_WIS", "SKILL%", "DM_STAT", "DM_P", "PIT_MU", "PIT_P", "CALIBRATION"
+            );
+            for m in &audit.models {
+                println!(
+                    "{:<30} {:>8.2} {:>6.2}x {:>+6.1}% {:>+7.2} {:>7.4} {:>7.3} {:>7.4}  {}",
+                    m.model_label,
+                    m.mean_wis,
+                    m.relative_wis_vs_naive,
+                    m.skill_score_pct,
+                    m.dm_stat_vs_naive,
+                    m.dm_two_sided_p,
+                    m.pit.mean_pit,
+                    m.pit.pit_p_value,
+                    m.pit.calibration_regime,
+                );
+            }
+            println!("Per-Horizon Skill Decay (Trained Inverse-WIS Ensemble vs Naive):");
+            for hr in &audit.horizon_profile {
+                println!(
+                    "  h={}w (n={}): Naive WIS={:.2} | Inv-WIS={:.2} (Rel {:.2}x, Skill {:+.1}%) | Cov50={:.1}% Cov95={:.1}%",
+                    hr.horizon_week,
+                    hr.evaluated_origins,
+                    hr.naive_mean_wis,
+                    hr.inv_wis_ensemble_mean_wis,
+                    hr.inv_wis_relative_vs_naive,
+                    hr.inv_wis_skill_score_pct,
+                    hr.inv_wis_coverage_50_pct,
+                    hr.inv_wis_coverage_95_pct,
+                );
+            }
+            if let Some(json_out) = args.get(4).filter(|s| !s.trim().is_empty() && s.as_str() != "-") {
+                export_forecast_calibration_json(&audit, Path::new(json_out))?;
+                println!("Exported Forecast Calibration Audit JSON -> {json_out}");
+            }
+            if let Some(csv_out) = args.get(5).filter(|s| !s.trim().is_empty() && s.as_str() != "-") {
+                export_forecast_calibration_csv(&audit, Path::new(csv_out))?;
+                println!("Exported Forecast Calibration Audit CSV -> {csv_out}");
             }
         }
         "backtest-wis" => {
