@@ -581,6 +581,232 @@ impl XorShift64 {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeirInterventionPoint {
+    pub contact_reduction_pct: f64,
+    pub effective_r_initial: f64,
+    pub peak_week_offset: usize,
+    pub peak_reported_weekly: f64,
+    pub cumulative_reported_cases: f64,
+    pub cumulative_true_infections: f64,
+    pub peak_reduction_pct_vs_baseline: f64,
+    pub cumulative_averted_cases: f64,
+    pub cumulative_averted_pct: f64,
+    pub achieves_suppression: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeirInterventionFrontier {
+    pub schema_version: String,
+    pub horizon_weeks: usize,
+    pub population: f64,
+    pub calibrated_r0: f64,
+    pub baseline_initial_r_eff: f64,
+    pub initial_immune_fraction: f64,
+    /// Analytical critical herd-immunity threshold p_c = max(0, 1 - 1 / R0).
+    pub herd_immunity_threshold_pct: f64,
+    /// Remaining immunization gap max(0, p_c - p_imm) as % of total population.
+    pub herd_immunity_deficit_pct: f64,
+    /// Estimated additional immune individuals required to achieve R_eff <= 1.0 without NPIs.
+    pub vaccinations_needed_for_herd_immunity: f64,
+    /// Analytical minimum contact-reduction % required to drive R_eff <= 1.0 immediately: max(0, 1 - 1 / R_eff).
+    pub critical_contact_reduction_pct: f64,
+    /// Exact SEIR Jacobian initial exponential growth rate r0 (per day): (-(sigma+gamma) + sqrt((sigma-gamma)^2 + 4*sigma*gamma*R_eff))/2.
+    pub initial_growth_rate_per_day: f64,
+    /// Implied initial doubling time (>0) or halving time (<0) in days: ln(2) / r0.
+    pub initial_doubling_time_days: Option<f64>,
+    pub baseline_peak_reported_weekly: f64,
+    pub baseline_cumulative_reported: f64,
+    pub points: Vec<SeirInterventionPoint>,
+}
+
+/// Evaluates an analytical herd-immunity & control-effort audit plus a multi-level deterministic
+/// SEIR/SEIRS contact-reduction intervention frontier (`0%` to `60%` by default).
+pub fn compute_seir_intervention_frontier(
+    observed_weekly: &[f64],
+    apply_nowcast: bool,
+    nowcast_cfg: Option<&ParametricNowcastConfig>,
+    base_cfg: &SeirConfig,
+    contact_levels: &[f64],
+) -> SeirInterventionFrontier {
+    let default_levels = [0.0, 0.10, 0.20, 0.30, 0.40, 0.50, 0.60];
+    let levels: &[f64] = if contact_levels.is_empty() {
+        &default_levels
+    } else {
+        contact_levels
+    };
+
+    // Baseline (contact_reduction = 0.0) calibration & RK4 projection
+    let mut baseline_cfg = *base_cfg;
+    baseline_cfg.contact_reduction = 0.0;
+    baseline_cfg.ensemble_runs = 10;
+    let baseline =
+        calibrate_and_project_seir(observed_weekly, apply_nowcast, nowcast_cfg, &baseline_cfg);
+
+    let r0 = baseline.calibrated_r0.max(0.0);
+    let r_eff_0 = baseline.initial_r_eff.max(0.0);
+    let p_imm = base_cfg.initial_immune_fraction.clamp(0.0, 1.0);
+    let p_c = if r0 > 1.0 { 1.0 - 1.0 / r0 } else { 0.0 };
+    let deficit = (p_c - p_imm).max(0.0);
+    let vax_needed = deficit * base_cfg.population.max(0.0);
+    let crit_c = if r_eff_0 > 1.0 {
+        1.0 - 1.0 / r_eff_0
+    } else {
+        0.0
+    };
+
+    // Exact SEIR linearized eigenvalue growth rate r0 (per day)
+    let sigma = 1.0 / base_cfg.latent_days.max(0.25);
+    let gamma = 1.0 / base_cfg.infectious_days.max(0.25);
+    let disc = ((sigma - gamma) * (sigma - gamma) + 4.0 * sigma * gamma * r_eff_0).max(0.0);
+    let r_daily = 0.5 * (-(sigma + gamma) + disc.sqrt());
+    let doubling_days = if r_daily.abs() > 1e-6 {
+        Some(std::f64::consts::LN_2 / r_daily)
+    } else {
+        None
+    };
+
+    let base_peak = baseline.peak_reported_weekly.max(0.0);
+    let base_cum_rep: f64 = baseline.steps.iter().map(|s| s.reported_weekly_mean).sum();
+
+    let mut points = Vec::with_capacity(levels.len());
+    for &c_raw in levels {
+        let c = c_raw.clamp(0.0, 0.90);
+        let mut cfg_c = baseline_cfg;
+        cfg_c.contact_reduction = c;
+        let sim = calibrate_and_project_seir(observed_weekly, apply_nowcast, nowcast_cfg, &cfg_c);
+        let cum_rep: f64 = sim.steps.iter().map(|s| s.reported_weekly_mean).sum();
+        let cum_true: f64 = sim.steps.iter().map(|s| s.true_weekly_infections).sum();
+        let peak_red_pct = if base_peak > 1e-9 {
+            100.0 * (base_peak - sim.peak_reported_weekly) / base_peak
+        } else {
+            0.0
+        };
+        let averted = (base_cum_rep - cum_rep).max(0.0);
+        let averted_pct = if base_cum_rep > 1e-9 {
+            100.0 * averted / base_cum_rep
+        } else {
+            0.0
+        };
+        points.push(SeirInterventionPoint {
+            contact_reduction_pct: c * 100.0,
+            effective_r_initial: sim.initial_r_eff,
+            peak_week_offset: sim.peak_week_offset,
+            peak_reported_weekly: sim.peak_reported_weekly,
+            cumulative_reported_cases: cum_rep,
+            cumulative_true_infections: cum_true,
+            peak_reduction_pct_vs_baseline: peak_red_pct,
+            cumulative_averted_cases: averted,
+            cumulative_averted_pct: averted_pct,
+            achieves_suppression: sim.initial_r_eff <= 1.0,
+        });
+    }
+
+    SeirInterventionFrontier {
+        schema_version: "1.0.0".to_string(),
+        horizon_weeks: base_cfg.horizon_weeks,
+        population: base_cfg.population,
+        calibrated_r0: r0,
+        baseline_initial_r_eff: r_eff_0,
+        initial_immune_fraction: p_imm,
+        herd_immunity_threshold_pct: p_c * 100.0,
+        herd_immunity_deficit_pct: deficit * 100.0,
+        vaccinations_needed_for_herd_immunity: vax_needed,
+        critical_contact_reduction_pct: crit_c * 100.0,
+        initial_growth_rate_per_day: r_daily,
+        initial_doubling_time_days: doubling_days,
+        baseline_peak_reported_weekly: base_peak,
+        baseline_cumulative_reported: base_cum_rep,
+        points,
+    }
+}
+
+pub fn format_seir_intervention_frontier_csv(frontier: &SeirInterventionFrontier) -> String {
+    let mut out = String::from(
+        "contact_reduction_pct,effective_r_initial,peak_week_offset,peak_reported_weekly,cumulative_reported_cases,cumulative_true_infections,peak_reduction_pct_vs_baseline,cumulative_averted_cases,cumulative_averted_pct,achieves_suppression\n",
+    );
+    for p in &frontier.points {
+        out.push_str(&format!(
+            "{:.1},{:.4},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{}\n",
+            p.contact_reduction_pct,
+            p.effective_r_initial,
+            p.peak_week_offset,
+            p.peak_reported_weekly,
+            p.cumulative_reported_cases,
+            p.cumulative_true_infections,
+            p.peak_reduction_pct_vs_baseline,
+            p.cumulative_averted_cases,
+            p.cumulative_averted_pct,
+            p.achieves_suppression,
+        ));
+    }
+    out
+}
+
+pub fn format_seir_intervention_frontier_json(frontier: &SeirInterventionFrontier) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("{\n");
+    let _ = writeln!(out, "  \"schema_version\": \"{}\",", frontier.schema_version);
+    let _ = writeln!(out, "  \"horizon_weeks\": {},", frontier.horizon_weeks);
+    let _ = writeln!(out, "  \"population\": {:.2},", frontier.population);
+    let _ = writeln!(out, "  \"calibrated_r0\": {:.4},", frontier.calibrated_r0);
+    let _ = writeln!(out, "  \"baseline_initial_r_eff\": {:.4},", frontier.baseline_initial_r_eff);
+    let _ = writeln!(out, "  \"initial_immune_fraction\": {:.4},", frontier.initial_immune_fraction);
+    let _ = writeln!(out, "  \"herd_immunity_threshold_pct\": {:.4},", frontier.herd_immunity_threshold_pct);
+    let _ = writeln!(out, "  \"herd_immunity_deficit_pct\": {:.4},", frontier.herd_immunity_deficit_pct);
+    let _ = writeln!(out, "  \"vaccinations_needed_for_herd_immunity\": {:.2},", frontier.vaccinations_needed_for_herd_immunity);
+    let _ = writeln!(out, "  \"critical_contact_reduction_pct\": {:.4},", frontier.critical_contact_reduction_pct);
+    let _ = writeln!(out, "  \"initial_growth_rate_per_day\": {:.6},", frontier.initial_growth_rate_per_day);
+    match frontier.initial_doubling_time_days {
+        Some(td) if td.is_finite() => {
+            let _ = writeln!(out, "  \"initial_doubling_time_days\": {:.4},", td);
+        }
+        _ => {
+            let _ = writeln!(out, "  \"initial_doubling_time_days\": null,");
+        }
+    }
+    let _ = writeln!(out, "  \"baseline_peak_reported_weekly\": {:.2},", frontier.baseline_peak_reported_weekly);
+    let _ = writeln!(out, "  \"baseline_cumulative_reported\": {:.2},", frontier.baseline_cumulative_reported);
+    let _ = writeln!(out, "  \"points\": [");
+    for (idx, p) in frontier.points.iter().enumerate() {
+        let comma = if idx + 1 < frontier.points.len() { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "    {{\"contact_reduction_pct\": {:.2}, \"effective_r_initial\": {:.4}, \"peak_week_offset\": {}, \"peak_reported_weekly\": {:.2}, \"cumulative_reported_cases\": {:.2}, \"cumulative_true_infections\": {:.2}, \"peak_reduction_pct_vs_baseline\": {:.2}, \"cumulative_averted_cases\": {:.2}, \"cumulative_averted_pct\": {:.2}, \"achieves_suppression\": {}}}{}",
+            p.contact_reduction_pct,
+            p.effective_r_initial,
+            p.peak_week_offset,
+            p.peak_reported_weekly,
+            p.cumulative_reported_cases,
+            p.cumulative_true_infections,
+            p.peak_reduction_pct_vs_baseline,
+            p.cumulative_averted_cases,
+            p.cumulative_averted_pct,
+            p.achieves_suppression,
+            comma
+        );
+    }
+    let _ = writeln!(out, "  ]");
+    out.push_str("}\n");
+    out
+}
+
+pub fn export_seir_intervention_frontier_json(
+    frontier: &SeirInterventionFrontier,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    std::fs::write(path, format_seir_intervention_frontier_json(frontier))
+        .map_err(|e| format!("Failed to write {}: {e}", path.display()))
+}
+
+pub fn export_seir_intervention_frontier_csv(
+    frontier: &SeirInterventionFrontier,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    std::fs::write(path, format_seir_intervention_frontier_csv(frontier))
+        .map_err(|e| format!("Failed to write {}: {e}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,5 +869,46 @@ mod tests {
                 s.true_weekly_infections
             );
         }
+    }
+
+    #[test]
+    fn test_seir_intervention_frontier_monotonic_and_thresholds() {
+        let history = vec![12.0, 18.0, 26.0, 39.0, 58.0, 84.0];
+        let cfg = SeirConfig {
+            population: 1_000_000.0,
+            initial_immune_fraction: 0.50,
+            r0: 4.0,
+            latent_days: 4.0,
+            infectious_days: 6.0,
+            auto_calibrate_r0_from_rt: false,
+            horizon_weeks: 16,
+            ensemble_runs: 20,
+            ..Default::default()
+        };
+        let frontier = compute_seir_intervention_frontier(&history, false, None, &cfg, &[]);
+        // R0 = 4.0 => p_c = 75%, p_imm = 50% => deficit = 25% (250,000 vaccinations)
+        assert!((frontier.herd_immunity_threshold_pct - 75.0).abs() < 1e-6);
+        assert!((frontier.herd_immunity_deficit_pct - 25.0).abs() < 1e-6);
+        assert!((frontier.vaccinations_needed_for_herd_immunity - 250_000.0).abs() < 1.0);
+        // R_eff = 4.0 * 0.50 = 2.0 => critical contact reduction = 50%
+        assert!((frontier.critical_contact_reduction_pct - 50.0).abs() < 1.0);
+        assert!(frontier.initial_growth_rate_per_day > 0.0);
+        assert!(frontier.initial_doubling_time_days.is_some());
+        assert_eq!(frontier.points.len(), 7);
+
+        // Monotonic cumulative case reduction as contact reduction increases
+        for w in frontier.points.windows(2) {
+            assert!(
+                w[1].cumulative_reported_cases <= w[0].cumulative_reported_cases + 1e-6,
+                "Expected monotonic suppression: {} > {}",
+                w[1].cumulative_reported_cases,
+                w[0].cumulative_reported_cases
+            );
+        }
+        assert!(frontier.points.last().is_some_and(|p| p.achieves_suppression));
+
+        let csv = format_seir_intervention_frontier_csv(&frontier);
+        assert!(csv.starts_with("contact_reduction_pct,effective_r_initial,"));
+        assert_eq!(csv.lines().count(), 8);
     }
 }

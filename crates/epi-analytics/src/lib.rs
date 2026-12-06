@@ -111,8 +111,10 @@ pub use renewal_rt::{
     CoriRtEstimate, CoriRtSeries, DelayAdjustedRtPoint, DelayAdjustedRtReport,
 };
 pub use seir::{
-    calibrate_and_project_seir, seir_pathogen_presets, SeirConfig, SeirForecastResult,
-    SeirPathogenPreset, SeirWeeklyStep,
+    calibrate_and_project_seir, compute_seir_intervention_frontier,
+    export_seir_intervention_frontier_csv, export_seir_intervention_frontier_json,
+    format_seir_intervention_frontier_csv, seir_pathogen_presets, SeirConfig, SeirForecastResult,
+    SeirInterventionFrontier, SeirInterventionPoint, SeirPathogenPreset, SeirWeeklyStep,
 };
 pub use sero_tnd_ve::{
     builtin_age_serosurvey_dataset, builtin_tnd_vaccine_study_dataset,

@@ -27,13 +27,13 @@ use epi_analytics::{
     compute_cori_rt, compute_delay_adjusted_cfr, compute_delay_adjusted_rt_and_growth,
     compute_disproportionality_2x2,
     compute_euromomo_excess_mortality, compute_kulldorff_spatial_clusters,
-    compute_multi_jurisdiction_dp_risk_digest,
+    compute_multi_jurisdiction_dp_risk_digest, compute_seir_intervention_frontier,
     compute_taylor_linearized_mean, compute_two_source_chapman, deconvolve_wastewater_timeseries,
     estimate_tnd_vaccine_effectiveness, export_aberration_consensus_csv,
     export_aberration_consensus_json, export_bipartite_network_dot, export_dp_risk_digest_csv,
     export_dp_risk_digest_json, export_forecast_calibration_csv, export_forecast_calibration_json,
-    export_outbreak_graphviz_dot, export_rt_growth_csv,
-    export_rt_growth_json,
+    export_outbreak_graphviz_dot, export_rt_growth_csv, export_rt_growth_json,
+    export_seir_intervention_frontier_csv, export_seir_intervention_frontier_json,
     fit_catalytic_seroprevalence, fit_dlnm_quasi_poisson, fit_multinomial_lineage_logistics,
     fit_negative_binomial_offspring, fit_three_source_loglinear_crc, nowcast_parametric_delay,
     parse_amr_isolates_csv, parse_cfr_incidence_deaths_csv, parse_contact_tracing_csv,
@@ -145,6 +145,7 @@ pub fn print_cli_help() {
     println!("  epiledger rt-growth [vid] [delay_wk] [json] [csv]        Delay-adjusted Cori Rt, P(Rt>1), r(t) & doubling time");
     println!("  epiledger nowcast [vintage_id] [delay_wk]                Run right-truncation reporting-delay nowcast");
     println!("  epiledger seir-forecast [vid] [weeks] [trajectories]     Run scoped-parallel RK4 + stochastic SEIR forecast");
+    println!("  epiledger seir-frontier [vid] [weeks] [json] [csv]       SEIR herd-immunity deficit & 0-60% NPI intervention frontier");
     println!("  epiledger backtest-wis [vid] [horizon] [origins]         Run K=11 WIS backtest & Inverse-WIS ensemble stacking");
     println!("  epiledger forecast-audit [vid] [h] [orig] [json] [csv]   Diebold-Mariano HAC skill, 10-bin PIT & horizon decay audit");
     println!("  epiledger export-sitrep [vid] [out.html] [mask]          Export standalone zero-JS HTML5/SVG Situation Report");
@@ -441,6 +442,63 @@ pub fn run_cli(args: &[String], db_path: &Path) -> Result<(), EpiError> {
                     s.infectious,
                     s.effective_rt
                 );
+            }
+        }
+        "seir-frontier" => {
+            let vid = args
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| "cdc_measles_2022_2026_v1".to_string());
+            let horizon: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(16);
+            let json_out = args.get(3).cloned();
+            let csv_out = args.get(4).cloned();
+            let ds = store
+                .load_vintage(&vid)?
+                .ok_or_else(|| EpiError::Schema(format!("Vintage '{vid}' not found")))?;
+            let counts: Vec<f64> = ds.points.iter().map(|p| p.count).collect();
+            let cfg = SeirConfig {
+                horizon_weeks: horizon,
+                ..Default::default()
+            };
+            let frontier = compute_seir_intervention_frontier(&counts, true, None, &cfg, &[]);
+            println!(
+                "SEIR Intervention Frontier & Herd-Immunity Audit: {} (Horizon {}w | R0={:.2} | R_eff={:.2})",
+                ds.title, frontier.horizon_weeks, frontier.calibrated_r0, frontier.baseline_initial_r_eff
+            );
+            println!(
+                "  Herd-Immunity Threshold p_c={:.1}% | Current Immune={:.1}% | Deficit={:.1}% ({:.0} needed) | Critical NPI c*={:.1}% | r0={:+.4}/d",
+                frontier.herd_immunity_threshold_pct,
+                frontier.initial_immune_fraction * 100.0,
+                frontier.herd_immunity_deficit_pct,
+                frontier.vaccinations_needed_for_herd_immunity,
+                frontier.critical_contact_reduction_pct,
+                frontier.initial_growth_rate_per_day,
+            );
+            println!(
+                "{:<8} {:>8} {:>8} {:>12} {:>12} {:>10} {:>12}",
+                "NPI_%", "R_EFF_0", "PEAK_WK", "PEAK_CASES", "CUM_CASES", "AVERT_%", "SUPPRESSED"
+            );
+            for p in &frontier.points {
+                println!(
+                    "{:<8.1} {:>8.2} {:>8} {:>12.1} {:>12.1} {:>9.1}% {:>12}",
+                    p.contact_reduction_pct,
+                    p.effective_r_initial,
+                    p.peak_week_offset,
+                    p.peak_reported_weekly,
+                    p.cumulative_reported_cases,
+                    p.cumulative_averted_pct,
+                    if p.achieves_suppression { "YES" } else { "NO" }
+                );
+            }
+            if let Some(jp) = json_out {
+                export_seir_intervention_frontier_json(&frontier, std::path::Path::new(&jp))
+                    .map_err(EpiError::Schema)?;
+                println!("Exported SEIR Intervention Frontier JSON -> {jp}");
+            }
+            if let Some(cp) = csv_out {
+                export_seir_intervention_frontier_csv(&frontier, std::path::Path::new(&cp))
+                    .map_err(EpiError::Schema)?;
+                println!("Exported SEIR Intervention Frontier CSV -> {cp}");
             }
         }
         "forecast-audit" => {

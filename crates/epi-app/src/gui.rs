@@ -32,10 +32,11 @@ use epi_analytics::{
     calibrate_and_project_seir, compute_aberration_consensus, compute_aberrations, compute_cori_rt,
     compute_delay_adjusted_rt_and_growth, compute_disproportionality_2x2,
     compute_kulldorff_spatial_clusters, compute_multi_jurisdiction_dp_risk_digest,
-    compute_taylor_linearized_mean, export_aberration_consensus_csv,
-    export_aberration_consensus_json, export_dp_risk_digest_csv, export_dp_risk_digest_json,
-    export_forecast_calibration_csv, export_forecast_calibration_json,
-    export_rt_growth_csv, export_rt_growth_json, nowcast_from_reporting_triangle,
+    compute_seir_intervention_frontier, compute_taylor_linearized_mean,
+    export_aberration_consensus_csv, export_aberration_consensus_json, export_dp_risk_digest_csv,
+    export_dp_risk_digest_json, export_forecast_calibration_csv, export_forecast_calibration_json,
+    export_rt_growth_csv, export_rt_growth_json, export_seir_intervention_frontier_csv,
+    export_seir_intervention_frontier_json, nowcast_from_reporting_triangle,
     nowcast_parametric_delay, run_kulldorff_circular_scan, seir_pathogen_presets,
     AberrationConfig, AberrationConsensusReport, AberrationMethod, AberrationSeries,
     ComplexSurveyEstimate, CoriRtConfig,
@@ -3349,6 +3350,8 @@ impl EpiLedgerGuiApp {
             ExportConsensusCsv,
             ExportForecastCalibrationJson,
             ExportForecastCalibrationCsv,
+            ExportSeirFrontierJson,
+            ExportSeirFrontierCsv,
         }
 
         let mut open = self.show_command_palette;
@@ -3440,6 +3443,16 @@ impl EpiLedgerGuiApp {
                 "export forecast calibration audit diebold mariano pit uniformity skill csv",
                 "[Export] Forecast Calibration, Diebold-Mariano & PIT Audit (.CSV)",
                 PaletteAction::ExportForecastCalibrationCsv,
+            ),
+            (
+                "export seir intervention frontier herd immunity deficit npi contact reduction json",
+                "[Export] SEIR Intervention Frontier & Herd-Immunity Deficit (.JSON)",
+                PaletteAction::ExportSeirFrontierJson,
+            ),
+            (
+                "export seir intervention frontier herd immunity deficit npi contact reduction csv",
+                "[Export] SEIR Intervention Frontier & Herd-Immunity Deficit (.CSV)",
+                PaletteAction::ExportSeirFrontierCsv,
             ),
         ];
         for (hay, label, act) in static_actions {
@@ -3690,6 +3703,56 @@ impl EpiLedgerGuiApp {
                     } else {
                         self.status_banner =
                             "Forecast Calibration Audit unavailable for current series.".to_string();
+                    }
+                }
+                PaletteAction::ExportSeirFrontierJson => {
+                    let counts: Vec<f64> = self.active_dataset.points.iter().map(|p| p.count).collect();
+                    let frontier = compute_seir_intervention_frontier(
+                        &counts,
+                        self.feed_nowcast_into_seir,
+                        Some(&self.nowcast_cfg),
+                        &self.seir_cfg,
+                        &[],
+                    );
+                    match export_seir_intervention_frontier_json(
+                        &frontier,
+                        std::path::Path::new("epiledger_seir_intervention_frontier.json"),
+                    ) {
+                        Ok(()) => {
+                            self.status_banner = format!(
+                                "Exported SEIR Intervention Frontier (p_c={:.1}%, c*={:.1}%) to epiledger_seir_intervention_frontier.json",
+                                frontier.herd_immunity_threshold_pct,
+                                frontier.critical_contact_reduction_pct
+                            );
+                        }
+                        Err(e) => {
+                            self.status_banner = format!("SEIR Frontier JSON export error: {e}")
+                        }
+                    }
+                }
+                PaletteAction::ExportSeirFrontierCsv => {
+                    let counts: Vec<f64> = self.active_dataset.points.iter().map(|p| p.count).collect();
+                    let frontier = compute_seir_intervention_frontier(
+                        &counts,
+                        self.feed_nowcast_into_seir,
+                        Some(&self.nowcast_cfg),
+                        &self.seir_cfg,
+                        &[],
+                    );
+                    match export_seir_intervention_frontier_csv(
+                        &frontier,
+                        std::path::Path::new("epiledger_seir_intervention_frontier.csv"),
+                    ) {
+                        Ok(()) => {
+                            self.status_banner = format!(
+                                "Exported SEIR Intervention Frontier (p_c={:.1}%, c*={:.1}%) to epiledger_seir_intervention_frontier.csv",
+                                frontier.herd_immunity_threshold_pct,
+                                frontier.critical_contact_reduction_pct
+                            );
+                        }
+                        Err(e) => {
+                            self.status_banner = format!("SEIR Frontier CSV export error: {e}")
+                        }
                     }
                 }
             }
