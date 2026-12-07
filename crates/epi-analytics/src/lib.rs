@@ -127,13 +127,18 @@ pub use spatial_scan_zones::{
     SpatialScanInputZone,
 };
 pub use superspreading_network::{
-    analyze_contact_tracing_network, branching_extinction_probability,
+    analyze_contact_tracing_network, blumberg_cluster_size_pmf, branching_extinction_probability,
     builtin_superspreading_outbreak_records, compute_brandes_betweenness,
-    compute_undirected_k_cores, export_bipartite_network_dot, fit_negative_binomial_offspring,
-    lloyd_smith_cases_for_transmission_share, lloyd_smith_top_share, negbin_pmf,
-    parse_contact_tracing_csv, poisson_99_sse_cutoff, poisson_pmf, BipartiteNetworkAnalysis,
-    CaseNetworkMetric, ContactTracingRecord, OffspringDispersionResult, OffspringFitConfig,
-    OffspringHistogramBin, SerialIntervalSummary, VenueAmplificationMetric, ZeroTruncationMode,
+    compute_superspreading_control_audit, compute_undirected_k_cores,
+    export_bipartite_network_dot, export_superspreading_control_csv,
+    export_superspreading_control_json, fit_negative_binomial_offspring,
+    format_superspreading_control_csv, lloyd_smith_cases_for_transmission_share,
+    lloyd_smith_top_share, negbin_pmf, parse_contact_tracing_csv, poisson_99_sse_cutoff,
+    poisson_pmf, random_isolation_extinction_prob, targeted_control_effective_r,
+    BipartiteNetworkAnalysis, CaseNetworkMetric, ClusterSizeProbPoint, ContactTracingRecord,
+    ControlFrontierPoint, MultiIntroRiskPoint, OffspringDispersionResult, OffspringFitConfig,
+    OffspringHistogramBin, SerialIntervalSummary, SuperspreadingControlAudit,
+    VenueAmplificationMetric, ZeroTruncationMode,
 };
 pub use survey_weights::{
     compute_taylor_linearized_mean, ComplexSurveyEstimate, LonelyPsuStrategy, SurveyObservation,

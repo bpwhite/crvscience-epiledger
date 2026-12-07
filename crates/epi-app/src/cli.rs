@@ -28,12 +28,14 @@ use epi_analytics::{
     compute_disproportionality_2x2,
     compute_euromomo_excess_mortality, compute_kulldorff_spatial_clusters,
     compute_multi_jurisdiction_dp_risk_digest, compute_seir_intervention_frontier,
-    compute_taylor_linearized_mean, compute_two_source_chapman, deconvolve_wastewater_timeseries,
+    compute_superspreading_control_audit, compute_taylor_linearized_mean,
+    compute_two_source_chapman, deconvolve_wastewater_timeseries,
     estimate_tnd_vaccine_effectiveness, export_aberration_consensus_csv,
     export_aberration_consensus_json, export_bipartite_network_dot, export_dp_risk_digest_csv,
     export_dp_risk_digest_json, export_forecast_calibration_csv, export_forecast_calibration_json,
     export_outbreak_graphviz_dot, export_rt_growth_csv, export_rt_growth_json,
     export_seir_intervention_frontier_csv, export_seir_intervention_frontier_json,
+    export_superspreading_control_csv, export_superspreading_control_json,
     fit_catalytic_seroprevalence, fit_dlnm_quasi_poisson, fit_multinomial_lineage_logistics,
     fit_negative_binomial_offspring, fit_three_source_loglinear_crc, nowcast_parametric_delay,
     parse_amr_isolates_csv, parse_cfr_incidence_deaths_csv, parse_contact_tracing_csv,
@@ -154,6 +156,7 @@ pub fn print_cli_help() {
     println!("  epiledger audit-verify [limit]                           Verify genesis-to-tip SHA-256 tamper-evident audit chain");
     println!("  epiledger pprl-bench [num_patients] [blocked|cartesian]  Benchmark LSH + Birth-Year hash-blocked PPRL scaling");
     println!("  epiledger offspring-k [z_list|csv|builtin] [all|ztnb]    Fit Negative Binomial R0 & dispersion k MLE + 80/20 share");
+    println!("  epiledger superspreading-control [csv|builtin] [all|ztnb] [json] [csv] Lloyd-Smith (2005) extinction, cluster-size & targeted control frontier");
     println!("  epiledger contact-network [pairs.csv|builtin] [out.dot]  Analyze bipartite case-venue k-core, betweenness & SI");
     println!("  epiledger wastewater-demix [snv.csv|builtin] [log2|sqrt] Deconvolve sewage SNV barcodes via Freyja L1 simplex");
     println!("  epiledger antibiogram [amr.csv|builtin] [dedup|raw] [u]  Compute CLSI M39 cumulative antibiogram & MDR/XDR");
@@ -1324,6 +1327,63 @@ pub fn run_cli(args: &[String], db_path: &Path) -> Result<(), EpiError> {
                     b.fitted_nb_prob * 100.0,
                     b.fitted_poisson_prob * 100.0
                 );
+            }
+        }
+        "superspreading-control" => {
+            let src_arg = args.get(1).map(String::as_str).unwrap_or("builtin");
+            let mode_arg = args.get(2).map(String::as_str).unwrap_or("all");
+            let json_out = args.get(3).map(String::as_str);
+            let csv_out = args.get(4).map(String::as_str);
+            let mode = if mode_arg.eq_ignore_ascii_case("ztnb")
+                || mode_arg.eq_ignore_ascii_case("truncated")
+            {
+                ZeroTruncationMode::ZeroTruncatedClustersOnly
+            } else {
+                ZeroTruncationMode::StandardAllCases
+            };
+            let cfg = OffspringFitConfig {
+                mode,
+                ..Default::default()
+            };
+            let recs = if src_arg.eq_ignore_ascii_case("builtin") {
+                builtin_superspreading_outbreak_records()
+            } else {
+                let raw = std::fs::read_to_string(src_arg)?;
+                parse_contact_tracing_csv(&raw)?
+            };
+            let net = analyze_contact_tracing_network(&recs, &cfg)?;
+            let audit = compute_superspreading_control_audit(
+                net.offspring_fit.r0_mle,
+                net.offspring_fit.k_mle,
+                &net.venue_metrics,
+            );
+            println!(
+                "Lloyd-Smith (2005) Superspreading Control Frontier (R0={:.3}, k={:.3}):",
+                audit.r0, audit.k
+            );
+            println!(
+                "  Single-Intro Extinction q_ext={:.1}% (Emergence={:.1}%) | Critical Pop c*={:.1}% vs Targeted c*={:.1}% ({:.2}x efficiency)",
+                audit.single_intro_extinction_prob * 100.0,
+                audit.single_intro_emergence_prob * 100.0,
+                audit.critical_pop_control_pct,
+                audit.critical_targeted_control_pct,
+                audit.targeted_control_efficiency_ratio,
+            );
+            println!(
+                "  Cluster Size Regime: Stutter (<=5)={:.1}% | Medium (6-15)={:.1}% | Large/Epidemic (>15)={:.1}% | Top-1/3 Venue Averted={:.1}%/{:.1}%",
+                audit.prob_stutter_le5 * 100.0,
+                audit.prob_medium_6_15 * 100.0,
+                audit.prob_large_or_epidemic_gt15 * 100.0,
+                audit.top1_venue_averted_pct,
+                audit.top3_venues_averted_pct,
+            );
+            if let Some(jp) = json_out {
+                export_superspreading_control_json(&audit, Path::new(jp))?;
+                println!("Saved Superspreading Control Frontier JSON -> {jp}");
+            }
+            if let Some(cp) = csv_out {
+                export_superspreading_control_csv(&audit, Path::new(cp))?;
+                println!("Saved Superspreading Control Frontier CSV -> {cp}");
             }
         }
         "contact-network" => {

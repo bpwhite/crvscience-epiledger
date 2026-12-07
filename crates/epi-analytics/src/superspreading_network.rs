@@ -1225,6 +1225,377 @@ pub fn builtin_superspreading_outbreak_records() -> Vec<ContactTracingRecord> {
     recs
 }
 
+/// Multi-introduction branching-process extinction & epidemic emergence risk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiIntroRiskPoint {
+    pub introductions: u32,
+    pub extinction_prob: f64,
+    pub emergence_prob: f64,
+}
+
+/// One effort level along the Lloyd-Smith (2005) population-wide vs. random-isolation vs. targeted control frontier.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlFrontierPoint {
+    pub control_effort_pct: f64,
+    pub r_eff_population: f64,
+    pub q_ext_population: f64,
+    pub q_ext_random_isolation: f64,
+    pub r_eff_targeted: f64,
+    pub q_ext_targeted: f64,
+}
+
+/// Exact Blumberg & Lloyd-Smith (2013) negative-binomial branching-process final cluster size probability.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterSizeProbPoint {
+    pub cluster_size: u32,
+    pub prob_exact: f64,
+    pub cum_prob: f64,
+}
+
+/// Comprehensive Lloyd-Smith (2005) containment, extinction, cluster-size & targeted-control audit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuperspreadingControlAudit {
+    pub r0: f64,
+    pub k: f64,
+    pub single_intro_extinction_prob: f64,
+    pub single_intro_emergence_prob: f64,
+    pub critical_pop_control_pct: f64,
+    pub critical_targeted_control_pct: f64,
+    pub targeted_control_efficiency_ratio: f64,
+    pub prob_stutter_le5: f64,
+    pub prob_medium_6_15: f64,
+    pub prob_large_or_epidemic_gt15: f64,
+    pub top1_venue_averted_pct: f64,
+    pub top2_venues_averted_pct: f64,
+    pub top3_venues_averted_pct: f64,
+    pub multi_intro_risks: Vec<MultiIntroRiskPoint>,
+    pub control_frontier: Vec<ControlFrontierPoint>,
+    pub cluster_size_dist: Vec<ClusterSizeProbPoint>,
+}
+
+/// Exact Galton-Watson extinction probability under random complete isolation of fraction `c`
+/// of cases prior to transmission: fixed point of `g(s) = c + (1 - c) * (1 + (r0 / k) * (1 - s))^(-k)`.
+pub fn random_isolation_extinction_prob(r0: f64, k: f64, control_frac: f64) -> f64 {
+    let c = control_frac.clamp(0.0, 1.0);
+    if c >= 1.0 || r0 <= 0.0 || (1.0 - c) * r0 <= 1.0 {
+        return 1.0;
+    }
+    let pgf = |s: f64| -> f64 {
+        let base = if k > 0.0 && k < 249.0 {
+            (1.0 + (r0 / k) * (1.0 - s)).powf(-k)
+        } else {
+            (-r0 * (1.0 - s)).exp()
+        };
+        c + (1.0 - c) * base
+    };
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0 - 1e-12;
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        if pgf(mid) > mid {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (0.5 * (lo + hi)).clamp(0.0, 1.0)
+}
+
+/// Residual effective reproduction number after suppressing the top fraction `c` of the
+/// Gamma(k, r0/k) individual infectiousness distribution (Lloyd-Smith et al. 2005).
+pub fn targeted_control_effective_r(r0: f64, k: f64, control_frac: f64) -> f64 {
+    let c = control_frac.clamp(0.0, 1.0);
+    if r0 <= 0.0 || c >= 1.0 {
+        return 0.0;
+    }
+    if c <= 0.0 {
+        return r0;
+    }
+    if k <= 0.0 || !k.is_finite() || k >= 249.0 {
+        // Homogeneous Poisson limit: all individuals have equal expected infectiousness.
+        return r0 * (1.0 - c);
+    }
+    let u = (1.0 - c).clamp(1e-12, 1.0 - 1e-12);
+    let x_u = gamma_quantile(u, k, 1.0);
+    let retained_share = regularized_gamma_p(k + 1.0, x_u).clamp(0.0, 1.0);
+    r0 * retained_share
+}
+
+/// Exact Blumberg & Lloyd-Smith (2013) final outbreak cluster size probability `P(Y = y | r0, k)`
+/// for a single introduction (`y >= 1`).
+pub fn blumberg_cluster_size_pmf(y: u32, r0: f64, k: f64) -> f64 {
+    if y == 0 {
+        return 0.0;
+    }
+    if r0 <= 0.0 {
+        return if y == 1 { 1.0 } else { 0.0 };
+    }
+    let yf = f64::from(y);
+    let ln_p = if k > 0.0 && k.is_finite() && k < 249.0 {
+        let ky = k * yf;
+        ln_gamma(ky + yf - 1.0)
+            - ln_gamma(ky)
+            - ln_gamma(yf + 1.0)
+            + (yf - 1.0) * (r0 / k).ln()
+            - (ky + yf - 1.0) * (1.0 + r0 / k).ln()
+    } else {
+        // Borel-Tanner Poisson limit: P(Y = y) = (y * r0)^(y - 1) * exp(-y * r0) / y!
+        (yf - 1.0) * (yf * r0).ln() - yf * r0 - ln_gamma(yf + 1.0)
+    };
+    if ln_p.is_finite() {
+        ln_p.exp().clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Computes the Lloyd-Smith (2005) Outbreak Containment, Multi-Introduction Extinction,
+/// Final Cluster Size Distribution & Targeted vs. Population-Wide Control Frontier Audit.
+pub fn compute_superspreading_control_audit(
+    r0: f64,
+    k: f64,
+    venue_metrics: &[VenueAmplificationMetric],
+) -> SuperspreadingControlAudit {
+    let r0_clean = if r0.is_finite() && r0 > 0.0 { r0 } else { 0.0 };
+    let k_clean = if k.is_finite() && k > 0.0 { k } else { 250.0 };
+
+    let q1 = branching_extinction_probability(r0_clean, k_clean);
+    let critical_pop_frac = if r0_clean > 1.0 {
+        (1.0 - 1.0 / r0_clean).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // Bisect critical targeted control fraction c*_targ where R_eff_targ(c) == 1.0
+    let critical_targ_frac = if r0_clean <= 1.0 {
+        0.0
+    } else {
+        let mut lo = 0.0_f64;
+        let mut hi = 1.0_f64;
+        for _ in 0..60 {
+            let mid = 0.5 * (lo + hi);
+            if targeted_control_effective_r(r0_clean, k_clean, mid) > 1.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+
+    let efficiency_ratio = if critical_targ_frac > 1e-9 {
+        critical_pop_frac / critical_targ_frac
+    } else {
+        1.0
+    };
+
+    let multi_intro_risks: Vec<MultiIntroRiskPoint> = [1_u32, 2, 5, 10, 20]
+        .iter()
+        .map(|&m| {
+            let ext = q1.powi(m as i32).clamp(0.0, 1.0);
+            MultiIntroRiskPoint {
+                introductions: m,
+                extinction_prob: ext,
+                emergence_prob: (1.0 - ext).clamp(0.0, 1.0),
+            }
+        })
+        .collect();
+
+    let mut control_frontier = Vec::with_capacity(10);
+    for step in 0..=9 {
+        let c = (step as f64) * 0.10;
+        let r_pop = r0_clean * (1.0 - c);
+        let q_pop = branching_extinction_probability(r_pop, k_clean);
+        let q_rand = random_isolation_extinction_prob(r0_clean, k_clean, c);
+        let r_targ = targeted_control_effective_r(r0_clean, k_clean, c);
+        let q_targ = branching_extinction_probability(r_targ, k_clean);
+        control_frontier.push(ControlFrontierPoint {
+            control_effort_pct: c * 100.0,
+            r_eff_population: r_pop,
+            q_ext_population: q_pop,
+            q_ext_random_isolation: q_rand,
+            r_eff_targeted: r_targ,
+            q_ext_targeted: q_targ,
+        });
+    }
+
+    let mut cluster_size_dist = Vec::with_capacity(15);
+    let mut cum = 0.0_f64;
+    let mut prob_le5 = 0.0_f64;
+    let mut prob_6_15 = 0.0_f64;
+    for y in 1..=15_u32 {
+        let p = blumberg_cluster_size_pmf(y, r0_clean, k_clean);
+        cum = (cum + p).min(1.0);
+        if y <= 5 {
+            prob_le5 += p;
+        } else {
+            prob_6_15 += p;
+        }
+        cluster_size_dist.push(ClusterSizeProbPoint {
+            cluster_size: y,
+            prob_exact: p,
+            cum_prob: cum,
+        });
+    }
+    let prob_gt15 = (1.0 - cum).clamp(0.0, 1.0);
+
+    let mut venue_shares: Vec<f64> = venue_metrics
+        .iter()
+        .map(|v| v.share_of_outbreak_transmissions.clamp(0.0, 1.0))
+        .collect();
+    venue_shares.sort_by(|a, b| b.total_cmp(a));
+    let top1 = venue_shares.iter().take(1).sum::<f64>().min(1.0) * 100.0;
+    let top2 = venue_shares.iter().take(2).sum::<f64>().min(1.0) * 100.0;
+    let top3 = venue_shares.iter().take(3).sum::<f64>().min(1.0) * 100.0;
+
+    SuperspreadingControlAudit {
+        r0: r0_clean,
+        k: k_clean,
+        single_intro_extinction_prob: q1,
+        single_intro_emergence_prob: (1.0 - q1).clamp(0.0, 1.0),
+        critical_pop_control_pct: critical_pop_frac * 100.0,
+        critical_targeted_control_pct: critical_targ_frac * 100.0,
+        targeted_control_efficiency_ratio: efficiency_ratio,
+        prob_stutter_le5: prob_le5.clamp(0.0, 1.0),
+        prob_medium_6_15: prob_6_15.clamp(0.0, 1.0),
+        prob_large_or_epidemic_gt15: prob_gt15,
+        top1_venue_averted_pct: top1,
+        top2_venues_averted_pct: top2,
+        top3_venues_averted_pct: top3,
+        multi_intro_risks,
+        control_frontier,
+        cluster_size_dist,
+    }
+}
+
+/// Formats the control frontier table of a [`SuperspreadingControlAudit`] as RFC 4180 CSV.
+pub fn format_superspreading_control_csv(audit: &SuperspreadingControlAudit) -> String {
+    let mut out = String::from(
+        "control_effort_pct,r_eff_population,q_ext_population,q_ext_random_isolation,r_eff_targeted,q_ext_targeted\n",
+    );
+    for pt in &audit.control_frontier {
+        out.push_str(&format!(
+            "{:.1},{:.4},{:.4},{:.4},{:.4},{:.4}\n",
+            pt.control_effort_pct,
+            pt.r_eff_population,
+            pt.q_ext_population,
+            pt.q_ext_random_isolation,
+            pt.r_eff_targeted,
+            pt.q_ext_targeted,
+        ));
+    }
+    out
+}
+
+/// Formats a [`SuperspreadingControlAudit`] as deterministic pretty-printed JSON.
+pub fn format_superspreading_control_json(audit: &SuperspreadingControlAudit) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("{\n");
+    let _ = writeln!(out, "  \"r0\": {:.6},", audit.r0);
+    let _ = writeln!(out, "  \"k\": {:.6},", audit.k);
+    let _ = writeln!(
+        out,
+        "  \"single_intro_extinction_prob\": {:.6},",
+        audit.single_intro_extinction_prob
+    );
+    let _ = writeln!(
+        out,
+        "  \"single_intro_emergence_prob\": {:.6},",
+        audit.single_intro_emergence_prob
+    );
+    let _ = writeln!(
+        out,
+        "  \"critical_pop_control_pct\": {:.4},",
+        audit.critical_pop_control_pct
+    );
+    let _ = writeln!(
+        out,
+        "  \"critical_targeted_control_pct\": {:.4},",
+        audit.critical_targeted_control_pct
+    );
+    let _ = writeln!(
+        out,
+        "  \"targeted_control_efficiency_ratio\": {:.4},",
+        audit.targeted_control_efficiency_ratio
+    );
+    let _ = writeln!(out, "  \"prob_stutter_le5\": {:.6},", audit.prob_stutter_le5);
+    let _ = writeln!(out, "  \"prob_medium_6_15\": {:.6},", audit.prob_medium_6_15);
+    let _ = writeln!(
+        out,
+        "  \"prob_large_or_epidemic_gt15\": {:.6},",
+        audit.prob_large_or_epidemic_gt15
+    );
+    let _ = writeln!(
+        out,
+        "  \"top1_venue_averted_pct\": {:.4},",
+        audit.top1_venue_averted_pct
+    );
+    let _ = writeln!(
+        out,
+        "  \"top2_venues_averted_pct\": {:.4},",
+        audit.top2_venues_averted_pct
+    );
+    let _ = writeln!(
+        out,
+        "  \"top3_venues_averted_pct\": {:.4},",
+        audit.top3_venues_averted_pct
+    );
+    let _ = writeln!(out, "  \"multi_intro_risks\": [");
+    for (i, m) in audit.multi_intro_risks.iter().enumerate() {
+        let comma = if i + 1 < audit.multi_intro_risks.len() { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "    {{\"introductions\": {}, \"extinction_prob\": {:.6}, \"emergence_prob\": {:.6}}}{}",
+            m.introductions, m.extinction_prob, m.emergence_prob, comma
+        );
+    }
+    let _ = writeln!(out, "  ],");
+    let _ = writeln!(out, "  \"control_frontier\": [");
+    for (i, pt) in audit.control_frontier.iter().enumerate() {
+        let comma = if i + 1 < audit.control_frontier.len() { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "    {{\"control_effort_pct\": {:.1}, \"r_eff_population\": {:.6}, \"q_ext_population\": {:.6}, \"q_ext_random_isolation\": {:.6}, \"r_eff_targeted\": {:.6}, \"q_ext_targeted\": {:.6}}}{}",
+            pt.control_effort_pct,
+            pt.r_eff_population,
+            pt.q_ext_population,
+            pt.q_ext_random_isolation,
+            pt.r_eff_targeted,
+            pt.q_ext_targeted,
+            comma
+        );
+    }
+    let _ = writeln!(out, "  ],");
+    let _ = writeln!(out, "  \"cluster_size_dist\": [");
+    for (i, cs) in audit.cluster_size_dist.iter().enumerate() {
+        let comma = if i + 1 < audit.cluster_size_dist.len() { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "    {{\"cluster_size\": {}, \"prob_exact\": {:.6}, \"cum_prob\": {:.6}}}{}",
+            cs.cluster_size, cs.prob_exact, cs.cum_prob, comma
+        );
+    }
+    let _ = writeln!(out, "  ]");
+    out.push_str("}\n");
+    out
+}
+
+pub fn export_superspreading_control_json(
+    audit: &SuperspreadingControlAudit,
+    path: &std::path::Path,
+) -> Result<(), EpiError> {
+    std::fs::write(path, format_superspreading_control_json(audit))?;
+    Ok(())
+}
+
+pub fn export_superspreading_control_csv(
+    audit: &SuperspreadingControlAudit,
+    path: &std::path::Path,
+) -> Result<(), EpiError> {
+    std::fs::write(path, format_superspreading_control_csv(audit))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1266,5 +1637,58 @@ mod tests {
         assert_eq!(net.venue_metrics[0].venue_id, "VEN-CHOIR-HALL");
         assert!(net.max_bipartite_k_core >= 1);
         assert!(net.serial_interval.mean_days > 2.5 && net.serial_interval.mean_days < 6.5);
+    }
+
+    #[test]
+    fn test_superspreading_control_frontier_targeted_efficiency_and_monotone_extinction() {
+        let audit = compute_superspreading_control_audit(2.5, 0.20, &[]);
+        assert!((audit.critical_pop_control_pct - 60.0).abs() < 1e-6);
+        assert!(
+            audit.critical_targeted_control_pct < 25.0,
+            "Targeted control threshold should be far below 60% for k=0.2, got {:.2}%",
+            audit.critical_targeted_control_pct
+        );
+        assert!(audit.targeted_control_efficiency_ratio > 2.5);
+        assert_eq!(audit.control_frontier.len(), 10);
+        for w in audit.control_frontier.windows(2) {
+            assert!(w[1].q_ext_population >= w[0].q_ext_population - 1e-9);
+            assert!(w[1].q_ext_random_isolation >= w[0].q_ext_random_isolation - 1e-9);
+            assert!(w[1].r_eff_targeted <= w[0].r_eff_targeted + 1e-9);
+        }
+        // Random isolation outperforms or matches population-wide R reduction at equal effort c
+        for pt in &audit.control_frontier {
+            assert!(pt.q_ext_random_isolation >= pt.q_ext_population - 1e-6);
+        }
+        let m5 = audit
+            .multi_intro_risks
+            .iter()
+            .find(|r| r.introductions == 5)
+            .expect("m=5 present");
+        assert!((m5.extinction_prob - audit.single_intro_extinction_prob.powi(5)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_blumberg_cluster_size_pmf_sums_to_one_subcritical_and_exports_csv() {
+        let sum_prob: f64 = (1..=120_u32)
+            .map(|y| blumberg_cluster_size_pmf(y, 0.6, 0.3))
+            .sum();
+        assert!(
+            (sum_prob - 1.0).abs() < 1e-3,
+            "Subcritical cluster size PMF must sum near 1.0, got {sum_prob}"
+        );
+
+        let recs = builtin_superspreading_outbreak_records();
+        let net = analyze_contact_tracing_network(&recs, &OffspringFitConfig::default())
+            .expect("network analysis succeeds");
+        let audit = compute_superspreading_control_audit(
+            net.offspring_fit.r0_mle,
+            net.offspring_fit.k_mle,
+            &net.venue_metrics,
+        );
+        assert!(audit.top1_venue_averted_pct > 25.0);
+        assert!(audit.top3_venues_averted_pct >= audit.top1_venue_averted_pct);
+        let csv = format_superspreading_control_csv(&audit);
+        assert!(csv.starts_with("control_effort_pct,r_eff_population,q_ext_population,"));
+        assert_eq!(csv.lines().count(), 11);
     }
 }

@@ -32,11 +32,13 @@ use epi_analytics::{
     calibrate_and_project_seir, compute_aberration_consensus, compute_aberrations, compute_cori_rt,
     compute_delay_adjusted_rt_and_growth, compute_disproportionality_2x2,
     compute_kulldorff_spatial_clusters, compute_multi_jurisdiction_dp_risk_digest,
-    compute_seir_intervention_frontier, compute_taylor_linearized_mean,
-    export_aberration_consensus_csv, export_aberration_consensus_json, export_dp_risk_digest_csv,
-    export_dp_risk_digest_json, export_forecast_calibration_csv, export_forecast_calibration_json,
-    export_rt_growth_csv, export_rt_growth_json, export_seir_intervention_frontier_csv,
-    export_seir_intervention_frontier_json, nowcast_from_reporting_triangle,
+    compute_seir_intervention_frontier, compute_superspreading_control_audit,
+    compute_taylor_linearized_mean, export_aberration_consensus_csv,
+    export_aberration_consensus_json, export_dp_risk_digest_csv, export_dp_risk_digest_json,
+    export_forecast_calibration_csv, export_forecast_calibration_json, export_rt_growth_csv,
+    export_rt_growth_json, export_seir_intervention_frontier_csv,
+    export_seir_intervention_frontier_json, export_superspreading_control_csv,
+    export_superspreading_control_json, nowcast_from_reporting_triangle,
     nowcast_parametric_delay, run_kulldorff_circular_scan, seir_pathogen_presets,
     AberrationConfig, AberrationConsensusReport, AberrationMethod, AberrationSeries,
     ComplexSurveyEstimate, CoriRtConfig,
@@ -3352,6 +3354,8 @@ impl EpiLedgerGuiApp {
             ExportForecastCalibrationCsv,
             ExportSeirFrontierJson,
             ExportSeirFrontierCsv,
+            ExportSuperspreadingControlJson,
+            ExportSuperspreadingControlCsv,
         }
 
         let mut open = self.show_command_palette;
@@ -3453,6 +3457,16 @@ impl EpiLedgerGuiApp {
                 "export seir intervention frontier herd immunity deficit npi contact reduction csv",
                 "[Export] SEIR Intervention Frontier & Herd-Immunity Deficit (.CSV)",
                 PaletteAction::ExportSeirFrontierCsv,
+            ),
+            (
+                "export superspreading control frontier lloyd smith extinction cluster size targeted json",
+                "[Export] Superspreading Control Frontier & Extinction Audit (.JSON)",
+                PaletteAction::ExportSuperspreadingControlJson,
+            ),
+            (
+                "export superspreading control frontier lloyd smith extinction cluster size targeted csv",
+                "[Export] Superspreading Control Frontier & Extinction Audit (.CSV)",
+                PaletteAction::ExportSuperspreadingControlCsv,
             ),
         ];
         for (hay, label, act) in static_actions {
@@ -3752,6 +3766,54 @@ impl EpiLedgerGuiApp {
                         }
                         Err(e) => {
                             self.status_banner = format!("SEIR Frontier CSV export error: {e}")
+                        }
+                    }
+                }
+                PaletteAction::ExportSuperspreadingControlJson => {
+                    let audit = compute_superspreading_control_audit(
+                        self.superspreading_net.active_offspring.r0_mle,
+                        self.superspreading_net.active_offspring.k_mle,
+                        &self.superspreading_net.analysis.venue_metrics,
+                    );
+                    match export_superspreading_control_json(
+                        &audit,
+                        std::path::Path::new("epiledger_superspreading_control_audit.json"),
+                    ) {
+                        Ok(()) => {
+                            self.status_banner = format!(
+                                "Exported Superspreading Control Audit (c*_pop={:.1}%, c*_targ={:.1}%, {:.2}x) to epiledger_superspreading_control_audit.json",
+                                audit.critical_pop_control_pct,
+                                audit.critical_targeted_control_pct,
+                                audit.targeted_control_efficiency_ratio
+                            );
+                        }
+                        Err(e) => {
+                            self.status_banner =
+                                format!("Superspreading Control JSON export error: {e}")
+                        }
+                    }
+                }
+                PaletteAction::ExportSuperspreadingControlCsv => {
+                    let audit = compute_superspreading_control_audit(
+                        self.superspreading_net.active_offspring.r0_mle,
+                        self.superspreading_net.active_offspring.k_mle,
+                        &self.superspreading_net.analysis.venue_metrics,
+                    );
+                    match export_superspreading_control_csv(
+                        &audit,
+                        std::path::Path::new("epiledger_superspreading_control_audit.csv"),
+                    ) {
+                        Ok(()) => {
+                            self.status_banner = format!(
+                                "Exported Superspreading Control Audit (c*_pop={:.1}%, c*_targ={:.1}%, {:.2}x) to epiledger_superspreading_control_audit.csv",
+                                audit.critical_pop_control_pct,
+                                audit.critical_targeted_control_pct,
+                                audit.targeted_control_efficiency_ratio
+                            );
+                        }
+                        Err(e) => {
+                            self.status_banner =
+                                format!("Superspreading Control CSV export error: {e}")
                         }
                     }
                 }
